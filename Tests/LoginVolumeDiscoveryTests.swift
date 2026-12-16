@@ -250,11 +250,18 @@ struct LoginVolumeDiscoveryTests {
             }
         }
         expect(unknown.run().candidates.map(\.uuid) == [a], "late provenance may establish external origin")
-        let incomplete = try Login()
-        incomplete.details["disk99s1"] = plist(["DeviceIdentifier": "disk99s1"])
-        let unidentified = incomplete.run()
-        expect(unidentified.skipped.isEmpty && unidentified.issues.first?.queryIssue?.failure == .missingUUID,
-               "an unidentifiable partition does not establish absence")
+        for fields in [
+            ["DeviceIdentifier": "disk99s1"],
+            ["DeviceIdentifier": "disk99s1", "VirtualOrPhysical": "Physical", "Internal": false]
+        ] as [[String: Any]] {
+            let incomplete = try Login()
+            incomplete.details["disk99s1"] = plist(fields)
+            let unidentified = incomplete.run()
+            expect(unidentified.skipped.isEmpty && unidentified.devicesByUUID.isEmpty &&
+                   unidentified.issues.first?.queryIssue?.failure == .missingUUID &&
+                   incomplete.time > 5 && incomplete.time <= 8,
+                   "an unidentified partition must be rechecked and cannot establish absence or a UUID")
+        }
         print("PASS: late external provenance and incomplete partition metadata")
 
         let fm = FileManager.default

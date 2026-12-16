@@ -34,6 +34,7 @@ private final class Login: LoginItem {
     var session = "before"
     var time: TimeInterval = 0
     var details = [String: [String: Any]]()
+    var list: [String: Any]?
     var commands = [[String]]()
     var checks = [[String]]()
     var executables = ["/sbin/mount"]
@@ -61,7 +62,7 @@ private final class Login: LoginItem {
     func execute(_ executable: String, _ args: [String], _ timeout: TimeInterval) -> CommandResult {
         expect(time >= 5, "disk queries must wait for login")
         if executable == Constants.diskUtilPath {
-            if args == ["list", "-plist"] { return plist(["AllDisks": details.keys.sorted()]) }
+            if args == ["list", "-plist"] { return plist(list ?? ["AllDisks": details.keys.sorted()]) }
             guard args.count == 3, args.prefix(2) == ["info", "-plist"], let raw = details[args[2]] else {
                 fatalError("expected a query by device, got \(args)")
             }
@@ -280,6 +281,21 @@ struct LoginMountTests {
             broken.reports[0].issues[0].message.contains("符号链接"),
             "a dangling link selected by the existing configuration rules cannot redirect login to a later target")
         print("PASS: login preserves the first valid configuration even if its symlink fails automatic checks")
+
+        let incomplete = try Login.forRemount()
+        try "\(a):\(incomplete.remountPath)\n\(b):\(incomplete.root.path)/B".write(
+            to: incomplete.config, atomically: true, encoding: .utf8)
+        incomplete.list = ["AllDisksAndPartitions": [
+            ["DeviceIdentifier": "disk20s1", "VolumeUUID": a], ["VolumeUUID": a.lowercased()],
+            ["DeviceIdentifier": "disk21s1", "VolumeUUID": b]
+        ]]
+        incomplete.add(b, "disk21s1")
+        incomplete.launch()
+        expect(incomplete.commands == [["-n", "/sbin/mount", "-t", "exfat", "/dev/disk21s1", incomplete.root.path + "/B"]] &&
+            incomplete.reports[0].issues.map(\.uuid) == [a] &&
+            incomplete.reports[0].issues[0].message.contains("卷状态未确认"),
+            "a record with no device identifier must block a known copy of its UUID, leaving B available")
+        print("PASS: incomplete duplicate identity protects the matching volume without blocking unrelated volumes")
 
         let partial = Login()
         let partialPath = partial.root.path
