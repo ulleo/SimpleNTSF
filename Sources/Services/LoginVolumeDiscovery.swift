@@ -48,6 +48,14 @@ struct LoginVolumeDiscovery {
     }
 
     func inspect() -> LoginInventory {
+        let configured = readConfiguration()
+        guard !configured.targets.isEmpty else { return configured }
+        guard !isCancelled() else { return LoginInventory() }
+        let timing = VolumeQuery.LoginTiming(now: now, sleep: sleep, isCancelled: isCancelled)
+        return query.identifyLoginVolumes(timing: timing, configuration: readConfiguration)
+    }
+
+    private func readConfiguration() -> LoginInventory {
         var result = LoginInventory()
         let content: String
         do { content = try String(contentsOf: configURL, encoding: .utf8) }
@@ -71,10 +79,6 @@ struct LoginVolumeDiscovery {
             }
         }
         result.issues.removeAll { $0.uuid.map(seen.contains) == true }
-        guard !result.targets.isEmpty else { return result }
-        guard !isCancelled() else { return LoginInventory() }
-        let timing = VolumeQuery.LoginTiming(now: now, sleep: sleep, isCancelled: isCancelled)
-        query.identifyLoginVolumes(in: &result, timing: timing)
-        return isCancelled() ? LoginInventory() : result
+        return result
     }
 }

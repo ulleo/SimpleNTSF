@@ -7,8 +7,8 @@ enum SimpleNTFSMain {
         let action = LoginTask.system.launch(
             arguments: Array(CommandLine.arguments.dropFirst()),
             launchedByAgent: getppid() == 1 && ProcessInfo.processInfo.environment["SIMPLENTFS_LOGIN_AGENT"] == "1"
-        ) { _ in
-            // The login task runs to completion here, before creating any SwiftUI scenes.
+        ) { run in
+            _ = run.mountVolumes()
         }
         if action == .openWindow { SimpleNTFSApp.main() }
     }

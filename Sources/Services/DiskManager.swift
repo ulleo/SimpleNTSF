@@ -77,7 +77,7 @@ class DiskManager: ObservableObject {
     
     init(configURL: URL? = nil, queryDisk: ((DiskInfo) throws -> DiskInfo)? = nil,
          executeOperation: ((VolumeOperation, DiskInfo) -> (success: Bool, message: String))? = nil,
-         executeCommand: CommandExecuting? = nil, operationVerificationTimeout: TimeInterval = 15) {
+         executeCommand: CommandExecuting? = nil, operationVerificationTimeout: TimeInterval = VolumeOperation.verificationTimeout) {
         self.configURL = configURL
         self.queryDisk = queryDisk
         self.executeOperation = executeOperation
@@ -456,7 +456,7 @@ class DiskManager: ObservableObject {
                 }
                 let remaining = deadline - ProcessInfo.processInfo.systemUptime
                 if remaining > 0 {
-                    DispatchQueue.main.asyncAfter(deadline: .now() + min(0.25, remaining), execute: poll)
+                    DispatchQueue.main.asyncAfter(deadline: .now() + min(VolumeOperation.verificationInterval, remaining), execute: poll)
                 } else {
                     let reason = "等待操作结果核实超时：" + mismatch + "；请刷新确认最终状态"
                     actual.queryState = .unconfirmed(reason: reason)
@@ -505,8 +505,7 @@ class DiskManager: ObservableObject {
         }
         
         let mountCommand = fileSystem.mountExecutable
-        let arguments = ["-n", mountCommand] + fileSystem.mountArguments(device: detail.device, target: resolvedMountPoint)
-        let result = executeCommand("/usr/bin/sudo", arguments, 15)
+        let result = fileSystem.mount(device: detail.device, target: resolvedMountPoint, execute: executeCommand)
         return operationExecution(result, command: mountCommand, successMessage: "挂载成功！")
     }
 
@@ -521,11 +520,7 @@ class DiskManager: ObservableObject {
     }
 
     private func operationExecution(_ result: CommandResult, command: String, successMessage: String) -> OperationExecution {
-        var message = result.success ? successMessage : result.message
-        let diagnostic = String(decoding: result.stderr, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
-        if !result.success && !diagnostic.isEmpty && !message.contains(diagnostic) {
-            message += "；" + diagnostic
-        }
+        let message = result.success ? successMessage : result.operationFailureMessage
         let denied = PermissionConfiguration.isAuthorizationDenied(result)
         let diagnosticMessage = message
         DispatchQueue.main.async {

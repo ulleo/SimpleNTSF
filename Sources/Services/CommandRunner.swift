@@ -19,6 +19,11 @@ struct CommandResult {
     var outputComplete: Bool = true
 
     var success: Bool { outcome == .exited(0) && processExited && outputComplete }
+    var operationFailureMessage: String {
+        let diagnostic = String(decoding: stderr, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
+        return diagnostic.isEmpty || message.contains(diagnostic) ? message : message + "；" + diagnostic
+    }
+
     var message: String {
         let details = String(decoding: stderr, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
         switch outcome {
