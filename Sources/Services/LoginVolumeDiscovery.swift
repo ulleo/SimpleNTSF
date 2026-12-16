@@ -18,12 +18,13 @@ struct LoginIssue {
 }
 
 struct LoginInventory {
-    enum Skip { case internalVolume, offline }
+    enum Skip { case internalVolume, offline, atTarget }
     var skipped: [String: Skip] = [:]
     var candidates: [DiskInfo] = []
     var issues: [LoginIssue] = []
     var devicesByUUID: [String: [String]] = [:]
     var mounts: [String: String] = [:]
+    var configuredPathByUUID: [String: String] = [:]
     var targets: [(uuid: String, path: String)] = []
 }
 
@@ -59,7 +60,8 @@ struct LoginVolumeDiscovery {
         var seen = Set<String>()
         for entry in entries where !seen.contains(entry.uuid) {
             do {
-                let path = try MountPoint.normalize(entry.mountPoint)
+                let path = try MountPoint.normalize(entry.mountPoint, requireExistingLinks: true)
+                result.configuredPathByUUID[entry.uuid] = entry.mountPoint
                 result.targets.append((entry.uuid, path))
                 seen.insert(entry.uuid)
             } catch {
