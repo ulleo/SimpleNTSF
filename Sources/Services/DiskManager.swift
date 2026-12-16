@@ -87,7 +87,7 @@ class DiskManager: ObservableObject {
     
     // MARK: - Validation
     
-    func isValidUUID(_ uuid: String) -> Bool {
+    static func isValidUUID(_ uuid: String) -> Bool {
         let pattern = "^[A-F0-9]{8}-[A-F0-9]{4}-[A-F0-9]{4}-[A-F0-9]{4}-[A-F0-9]{12}$"
         return uuid.range(of: pattern, options: [.regularExpression, .caseInsensitive]) != nil
     }
@@ -146,7 +146,7 @@ class DiskManager: ObservableObject {
 
             let lines = content.components(separatedBy: "\n")
             for line in lines {
-                if let entry = self.configurationEntry(line) {
+                if let entry = Self.configurationEntry(line) {
                     let uuid = entry.uuid
                     let mountPoint = entry.mountPoint
 
@@ -489,7 +489,7 @@ class DiskManager: ObservableObject {
             return DispatchQueue.main.sync { self.addDisk(uuid: uuid, mountPoint: mountPoint) }
         }
         let uuid = canonicalUUID(uuid)
-        guard isValidUUID(uuid) else {
+        guard Self.isValidUUID(uuid) else {
             return (false, "无效的 UUID 格式，请使用类似 E0719CA3-71B2-12E0-A9E0-12B4EA12B4C2 的格式")
         }
         
@@ -505,7 +505,7 @@ class DiskManager: ObservableObject {
             return (false, "读取配置文件失败")
         }
         guard !content.components(separatedBy: "\n").contains(where: {
-            configurationEntry($0)?.uuid == uuid
+            Self.configurationEntry($0)?.uuid == uuid
         }) else { return (false, "该卷已存在挂载配置") }
         if !content.isEmpty && !content.hasSuffix("\n") { content += "\n" }
         content += "\(uuid):\(resolvedMountPoint)\n"
@@ -544,7 +544,7 @@ class DiskManager: ObservableObject {
         var replaced = false
         var lines: [String] = []
         for line in content.components(separatedBy: "\n") {
-            if configurationEntry(line)?.uuid == uuid {
+            if Self.configurationEntry(line)?.uuid == uuid {
                 if !replaced { lines.append("\(uuid):\(resolvedMountPoint)" + (line.hasSuffix("\r") ? "\r" : "")) }
                 replaced = true
             } else { lines.append(line) }
@@ -575,7 +575,7 @@ class DiskManager: ObservableObject {
         defer { fileLock.unlock() }
         
         guard var content = try? String(contentsOfFile: configPath, encoding: .utf8) else { return false }
-        let lines = content.components(separatedBy: "\n").filter { configurationEntry($0)?.uuid != uuid }
+        let lines = content.components(separatedBy: "\n").filter { Self.configurationEntry($0)?.uuid != uuid }
         content = lines.joined(separator: "\n")
 
         do {
@@ -592,11 +592,11 @@ class DiskManager: ObservableObject {
     private func canonicalUUID(_ uuid: String) -> String { uuid.uppercased() }
 
     /// UUID formatting is flexible; the target after the separator retains its actual path bytes.
-    private func configurationEntry(_ rawLine: String) -> (uuid: String, mountPoint: String)? {
+    static func configurationEntry(_ rawLine: String) -> (uuid: String, mountPoint: String)? {
         let line = rawLine.hasSuffix("\r") ? String(rawLine.dropLast()) : rawLine
         guard !line.trimmingCharacters(in: .whitespaces).hasPrefix("#"),
               let separator = line.firstIndex(of: ":") else { return nil }
-        let uuid = canonicalUUID(line[..<separator].trimmingCharacters(in: .whitespaces))
+        let uuid = line[..<separator].trimmingCharacters(in: .whitespaces).uppercased()
         guard isValidUUID(uuid) else { return nil }
         let path = line[line.index(after: separator)...].drop(while: { $0 == " " || $0 == "\t" })
         return (uuid, String(path))
