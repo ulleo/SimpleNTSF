@@ -28,6 +28,11 @@ enum VolumeFileSystem: String, CaseIterable {
         return (type.map { ["-t", $0] } ?? []) + ["/dev/" + device, target]
     }
 
+    func mount(device: String, target: String, execute: CommandExecuting) -> CommandResult {
+        let arguments = ["-n", mountExecutable] + mountArguments(device: device, target: target)
+        return execute("/usr/bin/sudo", arguments, 15)
+    }
+
     static var requiredPermissionCommands: [String] {
         var commands: [String] = []
         for fileSystem in allCases where !commands.contains(fileSystem.mountExecutable) {
@@ -75,8 +80,8 @@ struct VolumeQuery {
         self.execute = execute
     }
 
-    func details(identifier: String) throws -> VolumeDetails {
-        let detail = try volume(from: info(identifier))
+    func details(identifier: String, timeout: TimeInterval = 3) throws -> VolumeDetails {
+        let detail = try volume(from: info(identifier, timeout: timeout))
         if let requested = UUID(uuidString: identifier), detail.uuid != requested.uuidString {
             throw VolumeQueryFailure.malformed("卷 UUID 与请求不一致")
         }
@@ -153,7 +158,7 @@ struct VolumeQuery {
         let isCancelled: () -> Bool
     }
 
-    func identifyLoginVolumes(in result: inout LoginInventory, timing: LoginTiming) {
+    func identifyLoginVolumes(timing: LoginTiming, configuration: () -> LoginInventory) -> LoginInventory {
         var inventory = Inventory()
         do {
             inventory = try enumerate(login: timing)
@@ -161,6 +166,9 @@ struct VolumeQuery {
             let failure = error as? VolumeQueryFailure ?? .failed(error.localizedDescription)
             inventory.issues.append(VolumeScanIssue(device: nil, failure: failure))
         }
+        guard !timing.isCancelled() else { return LoginInventory() }
+        // Listing devices can take seconds. Match the completed snapshot against the latest saved targets.
+        var result = configuration()
         for device in inventory.order {
             if let uuid = inventory.uuids[device] {
                 result.devicesByUUID[uuid, default: []].append(device)
@@ -198,6 +206,7 @@ struct VolumeQuery {
                 }
             }
         }
+        return result
     }
 
     private func enumerate(login: LoginTiming? = nil) throws -> Inventory {

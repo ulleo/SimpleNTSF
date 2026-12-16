@@ -5,16 +5,22 @@ enum VolumeOperation: Equatable {
     case unmount
     case remount
 
-    func verificationFailure(actual: DiskInfo, targetMountPoint: String) -> String? {
+    static let verificationTimeout: TimeInterval = 15
+    static let verificationInterval: TimeInterval = 0.25
+
+    func verificationFailure(actual: DiskInfo, targetMountPoint: String,
+                             equivalent: (String, String) -> Bool = { current, target in
+        guard let lhs = try? MountPoint.resolvedPath(current),
+              let rhs = try? MountPoint.resolvedPath(target) else { return false }
+        return lhs == rhs
+    }) -> String? {
         guard actual.isStateConfirmed else { return nil }
         switch self {
         case .unmount:
             return actual.isMounted ? "核实后卷仍处于挂载状态，卸载未完成" : nil
         case .mount, .remount:
             guard actual.isMounted else { return "核实后卷仍未挂载，挂载未完成" }
-            guard !actual.currentMount.isEmpty,
-                  let current = try? MountPoint.resolvedPath(actual.currentMount),
-                  let target = try? MountPoint.resolvedPath(targetMountPoint), current == target else {
+            guard !actual.currentMount.isEmpty, equivalent(actual.currentMount, targetMountPoint) else {
                 return "核实后的实际挂载点与请求的目标不一致：\(actual.currentMount)"
             }
             return nil
