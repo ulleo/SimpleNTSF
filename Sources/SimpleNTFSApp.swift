@@ -3,14 +3,20 @@ import SwiftUI
 @main
 enum SimpleNTFSMain {
     @MainActor
-    static func main() {
-        let action = LoginTask.system.launch(
-            arguments: Array(CommandLine.arguments.dropFirst()),
-            launchedByAgent: getppid() == 1 && ProcessInfo.processInfo.environment["SIMPLENTFS_LOGIN_AGENT"] == "1"
-        ) { run in
-            _ = run.mountVolumes()
+    static func main() async {
+        let arguments = Array(CommandLine.arguments.dropFirst())
+        // Enter AppKit on the original main thread before the first suspension.
+        if LoginTask.opensWindow(arguments: arguments) {
+            SimpleNTFSApp.main()
+            return
         }
-        if action == .openWindow { SimpleNTFSApp.main() }
+        _ = await LoginTask.system.launch(
+            arguments: arguments,
+            launchedByAgent: getppid() == 1 && ProcessInfo.processInfo.environment["SIMPLENTFS_LOGIN_AGENT"] == "1",
+            notifications: SystemLoginNotifications()
+        ) { run in
+            run.mountVolumes()
+        }
     }
 }
 

@@ -1,31 +1,5 @@
 import SwiftUI
 
-@MainActor
-final class LoginPreferences: ObservableObject {
-    @Published private(set) var setting = LoginSetting(isOn: false)
-    @Published private(set) var updating = false
-
-    func refresh() {
-        update { LoginTask.system.setting() }
-    }
-
-    func setEnabled(_ enabled: Bool) {
-        update { LoginTask.system.setEnabled(enabled) }
-    }
-
-    private func update(_ operation: @escaping () -> LoginSetting) {
-        guard !updating else { return }
-        updating = true
-        DispatchQueue.global(qos: .userInitiated).async {
-            let value = operation()
-            DispatchQueue.main.async {
-                self.setting = value
-                self.updating = false
-            }
-        }
-    }
-}
-
 struct LoginToggle: View {
     @EnvironmentObject private var preferences: LoginPreferences
 
@@ -43,6 +17,11 @@ struct LoginToggle: View {
                 Text("系统已禁用登录项，请在系统设置中允许后台运行或尝试关闭后重新开启。").foregroundColor(.orange)
             case .failure(let reason):
                 Text(reason).foregroundColor(.red)
+            }
+            if let warning = preferences.notificationWarning {
+                Text(warning).foregroundColor(.orange)
+            } else if preferences.explainingNotifications {
+                Text("仅在自动挂载异常时发送一条汇总通知。").foregroundColor(.secondary)
             }
         }
         .font(.caption)
