@@ -62,6 +62,9 @@ private final class Login {
     }
 }
 
+private let root = FileManager.default.homeDirectoryForCurrentUser
+    .appendingPathComponent(".simplentfs-login-test-" + UUID().uuidString)
+
 @main
 struct LoginVolumeDiscoveryTests {
     static func main() throws {
@@ -253,5 +256,136 @@ struct LoginVolumeDiscoveryTests {
         expect(unidentified.skipped.isEmpty && unidentified.issues.first?.queryIssue?.failure == .missingUUID,
                "an unidentifiable partition does not establish absence")
         print("PASS: late external provenance and incomplete partition metadata")
+
+        let fm = FileManager.default
+        let home = fm.homeDirectoryForCurrentUser
+        try fm.createDirectory(at: root, withIntermediateDirectories: false)
+        atexit { try? FileManager.default.removeItem(at: root) }
+        let cloned = try Login("\(a):\(root.path)/A\n\(b):\(root.path)/B")
+        cloned.list = plist(["AllDisks": ["disk99s1", "disk2s1", "disk3s1"]])
+        cloned.details["disk2s1"] = plist(["DeviceIdentifier": "disk2s1", "VolumeUUID": a.lowercased(),
+                                          "Internal": true, "FilesystemType": "ntfs"])
+        cloned.details["disk3s1"] = plist(["DeviceIdentifier": "disk3s1", "VolumeUUID": b,
+                                          "Internal": false, "FilesystemType": "exfat"])
+        let safe = cloned.run().checkedForLogin()
+        expect(safe.candidates.map(\.uuid) == [b] && safe.issues.map(\.uuid) == [a] &&
+               ["UUID", "disk99s1", "disk2s1"].allSatisfy(safe.issues[0].message.contains),
+               "exclude all copies of a UUID before any command, including a clone hidden by external filtering")
+        print("PASS: UUID conflict identifies both devices and preserves unrelated volumes")
+
+        let alias = root.appendingPathComponent("alias")
+        try fm.createSymbolicLink(atPath: alias.path, withDestinationPath: ".")
+        let c = "CBCDEF12-1234-1234-1234-123456789ABC"
+        let shared = try Login("""
+            \(a):\(root.path)/shared/child
+            \(a):\(root.path)/other
+            \(b):\(alias.path)/./shared/child
+            \(c):\(root.path)/other
+            """)
+        shared.list = cloned.list
+        shared.details["disk2s1"] = plist(["DeviceIdentifier": "disk2s1", "VolumeUUID": b,
+                                          "Internal": false, "FilesystemType": "ntfs", "MountPoint": "/Volumes/Old"])
+        shared.details["disk3s1"] = plist(["DeviceIdentifier": "disk3s1", "VolumeUUID": c,
+                                          "Internal": false, "FilesystemType": "ntfs"])
+        let conflicts = shared.run().checkedForLogin()
+        expect(conflicts.candidates.map(\.uuid) == [c] && conflicts.issues.map(\.uuid) == [a, b] &&
+               conflicts.issues.allSatisfy { $0.message.contains("目标挂载点冲突") } &&
+               !fm.fileExists(atPath: root.path + "/shared"),
+               "report both connected volumes targeting equivalent paths without creating either shared target")
+        print("PASS: equivalent missing targets conflict before any operation and duplicate configurations do not")
+
+        let mounted = root.appendingPathComponent("mounted")
+        try fm.createDirectory(at: mounted, withIntermediateDirectories: false)
+        let marker = mounted.appendingPathComponent(".keep")
+        try "preserve".write(to: marker, atomically: true, encoding: .utf8)
+        let correct = try Login("\(a):\(mounted.path)\n\(b):\(mounted.path)")
+        correct.details["disk99s1"] = plist(["DeviceIdentifier": "disk99s1", "VolumeUUID": a,
+                                            "FilesystemType": "ntfs", "Internal": false, "Writable": false,
+                                            "MountPoint": alias.path + "/mounted/."])
+        let quietMount = correct.run().checkedForLogin()
+        let preserved = try String(contentsOf: marker, encoding: .utf8)
+        expect(quietMount.candidates.isEmpty && quietMount.issues.isEmpty && preserved == "preserve" &&
+               quietMount.skipped[a] == .atTarget && quietMount.skipped[b] == .offline,
+               "read-only NTFS at an equivalent target must be left alone even with files and an offline peer")
+        print("PASS: already at target precedes directory checks")
+
+        let emptyTarget = root.appendingPathComponent("empty")
+        try fm.createDirectory(at: emptyTarget, withIntermediateDirectories: false)
+        let protected = try Login("\(a):\(mounted.path)\n\(b):\(home.path)\n\(c):\(emptyTarget.path)")
+        protected.list = shared.list
+        protected.details = shared.details
+        let permitted = protected.run().checkedForLogin()
+        let untouched = try String(contentsOf: marker, encoding: .utf8)
+        expect(permitted.candidates.map(\.uuid) == [c] && permitted.issues.map(\.uuid) == [a, b] &&
+               permitted.issues[0].message.contains("非空") && permitted.issues[1].message.contains("主目录") &&
+               untouched == "preserve",
+               "protect hidden files and home itself while accepting an empty subdirectory")
+        print("PASS: nonempty directories and the user's home are protected")
+
+        let occupied = try Login("\(a):\(emptyTarget.path)\n\(b):\(root.path)/nested\n\(c):\(root.path)/own/child")
+        occupied.list = plist(["AllDisks": ["disk99s1", "disk2s1", "disk3s1", "disk4s1", "disk5s1"]])
+        occupied.details = shared.details
+        occupied.details["disk3s1"] = plist(["DeviceIdentifier": "disk3s1", "VolumeUUID": c,
+                                            "FilesystemType": "ntfs", "Internal": false,
+                                            "MountPoint": root.path + "/own"])
+        occupied.details["disk4s1"] = plist(["DeviceIdentifier": "disk4s1", "MountPoint": alias.path + "/empty"])
+        occupied.details["disk5s1"] = plist(["DeviceIdentifier": "disk5s1", "MountPoint": root.path + "/nested/child"])
+        let blocked = occupied.run().checkedForLogin()
+        expect(blocked.candidates.isEmpty && blocked.issues.map(\.uuid) == [a, b, c] &&
+               blocked.issues.allSatisfy { $0.message.contains("占用") } &&
+               !fm.fileExists(atPath: root.path + "/own/child"),
+               "reject another mount, a target covering one, and a subdirectory inside the volume to unmount")
+        print("PASS: existing mounts, including unconfigured volumes, protect overlapping targets")
+
+        let missing = try Login("\(a):\(alias.path)/new/sub: dir  ")
+        let checked = missing.run().checkedForLogin()
+        let target = root.path + "/new/sub: dir  "
+        expect(checked.candidates.map(\.mountPoint) == [target] && !fm.fileExists(atPath: root.path + "/new"),
+               "planning must not create a missing directory, even for a safe target")
+        try checked.prepareTarget(for: checked.candidates[0])
+        let contents = try fm.contentsOfDirectory(atPath: target)
+        expect(contents.isEmpty, "only execution may create the safe, empty subdirectory")
+        try permitted.prepareTarget(for: permitted.candidates[0])
+        print("PASS: safe creation is deferred to execution and a valid empty target is reused")
+
+        try fm.createSymbolicLink(atPath: root.path + "/broken", withDestinationPath: "missing")
+        try fm.createSymbolicLink(atPath: root.path + "/outside", withDestinationPath: "/")
+        let unsafe = try Login("\(a):\(root.path)/broken/child\n\(b):\(root.path)/outside/foo")
+        let invalid = unsafe.run().checkedForLogin()
+        expect(invalid.candidates.isEmpty && invalid.issues.map(\.uuid) == [a, b] &&
+               !fm.fileExists(atPath: root.path + "/missing"),
+               "do not repair a dangling symlink or follow one escaping home")
+        print("PASS: broken symlinks and targets outside home are rejected")
+
+        let names = try Login("\(a):\(root.path)/Data\n\(b):\(root.path)/data")
+        names.list = plist(["AllDisks": ["disk99s1", "disk2s1"]])
+        names.details = shared.details
+        let comparison = names.run().checkedForLogin()
+        let aliases = fm.fileExists(atPath: root.path + "/EMPTY")
+        expect(comparison.candidates.map(\.uuid) == (aliases ? [] : [a, b]) &&
+               comparison.issues.map(\.uuid) == (aliases ? [a, b] : []),
+               "two missing targets differing only in case conflict only on case-insensitive filesystems")
+        print("PASS: target comparison respects the home filesystem's case sensitivity")
+
+        let link = root.appendingPathComponent("queued")
+        try fm.createSymbolicLink(atPath: link.path, withDestinationPath: ".")
+        let queued = try Login("\(a):\(link.path)/late\n\(b):\(emptyTarget.path)\n\(c):\(root.path)/changed/child")
+        queued.list = shared.list
+        queued.details = shared.details
+        let pending = queued.run().checkedForLogin()
+        expect(pending.candidates.count == 3, "all three targets initially pass")
+        try fm.removeItem(at: link)
+        try fm.createSymbolicLink(atPath: link.path, withDestinationPath: "/")
+        try "new".write(to: emptyTarget.appendingPathComponent("new"), atomically: true, encoding: .utf8)
+        try fm.createSymbolicLink(atPath: root.path + "/changed", withDestinationPath: "mounted")
+        for disk in pending.candidates {
+            do {
+                try pending.prepareTarget(for: disk)
+                expect(false, "a replaced symlink, new file or redirected parent must block execution for \(disk.uuid)")
+            } catch {}
+        }
+        expect(!fm.fileExists(atPath: root.path + "/late") && !fm.fileExists(atPath: mounted.path + "/child"),
+               "no missing target should be created when its path changed")
+        print("PASS: last-minute target changes block execution and preserve local files")
     }
 }

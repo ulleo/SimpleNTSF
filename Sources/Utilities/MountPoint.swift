@@ -13,7 +13,7 @@ enum MountPoint {
 
     // Resolve each existing ancestor before appending nonexistent children. Foundation's
     // resolvingSymlinksInPath alone leaves symlinks unresolved when the final path is absent.
-    private static func resolve(_ path: String, depth: Int) throws -> String {
+    private static func resolve(_ path: String, depth: Int, requireExistingLinks: Bool = false) throws -> String {
         guard depth < 40 else { throw Invalid(message: "挂载点包含循环符号链接") }
         var result = URL(fileURLWithPath: "/")
         for part in path.split(separator: "/") {
@@ -22,20 +22,23 @@ enum MountPoint {
             let parent = result
             result.appendPathComponent(String(part))
             if let destination = try? FileManager.default.destinationOfSymbolicLink(atPath: result.path) {
+                if requireExistingLinks && !FileManager.default.fileExists(atPath: result.path) {
+                    throw Invalid(message: "无法确认挂载点的符号链接有效：" + result.path)
+                }
                 let target = destination.hasPrefix("/") ? destination : parent.path + "/" + destination
-                result = URL(fileURLWithPath: try resolve(target, depth: depth + 1))
+                result = URL(fileURLWithPath: try resolve(target, depth: depth + 1, requireExistingLinks: requireExistingLinks))
             }
         }
         return result.path
     }
 
-    static func normalize(_ path: String) throws -> String {
+    static func normalize(_ path: String, requireExistingLinks: Bool = false) throws -> String {
         guard !path.isEmpty, !path.contains("\n"), !path.contains("\r"), !path.contains("\0") else {
             throw Invalid(message: "请填写有效的目标挂载点，不能包含换行或空字符")
         }
         let expanded = (path as NSString).expandingTildeInPath
         guard expanded.hasPrefix("/") else { throw Invalid(message: "挂载点必须为绝对路径或 ~/ 开头的路径") }
-        let resolved = try resolvedPath(path)
+        let resolved = try resolve(expanded, depth: 0, requireExistingLinks: requireExistingLinks)
         for prefix in Constants.forbiddenMountPrefixes {
             if contains(resolved, in: try resolvedPath(prefix)) {
                 throw Invalid(message: "不允许挂载到系统目录：\(prefix)")
