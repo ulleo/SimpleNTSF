@@ -72,7 +72,13 @@ struct LoginTask {
             return try locked {
                 var state = try read()
                 guard state.isOn else { return LoginSetting(isOn: false) }
-                switch item.status {
+                let status = item.status
+                // A disabled agent may never launch at login. A window can observe that session first.
+                if status != .enabled, let current = session(), state.session != current {
+                    state.session = current
+                    try save(state)
+                }
+                switch status {
                 case .enabled:
                     if !state.approved {
                         state.approved = true
@@ -137,9 +143,15 @@ struct LoginTask {
               let lease = try? lock("login-run.lock", wait: false) else { return (.exit, nil) }
         let claimed = try? locked { () -> LoginRun? in
             var state = try read()
-            guard state.isOn, let current = session(), state.session != current, item.status == .enabled else { return nil }
-            // Commit the claim before the first operation, even if this process never returns.
+            guard state.isOn, let current = session(), state.session != current else { return nil }
+            // Re-approval can launch the agent again without another login.
             state.session = current
+            guard item.status == .enabled else {
+                state.run = nil
+                try save(state)
+                return nil
+            }
+            // Commit the claim before the first operation, even if this process never returns.
             state.approved = true
             let id = UUID()
             state.run = id
