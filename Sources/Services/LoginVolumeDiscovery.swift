@@ -47,11 +47,11 @@ struct LoginVolumeDiscovery {
         return LoginInventory()
     }
 
-    func inspect() -> LoginInventory {
+    func inspect(rechecking device: String? = nil) -> LoginInventory {
         let configured = readConfiguration()
         guard !configured.targets.isEmpty else { return configured }
         guard !isCancelled() else { return LoginInventory() }
-        let timing = VolumeQuery.LoginTiming(now: now, sleep: sleep, isCancelled: isCancelled)
+        let timing = VolumeQuery.LoginTiming(now: now, sleep: sleep, isCancelled: isCancelled, recheckDevice: device)
         return query.identifyLoginVolumes(timing: timing, configuration: readConfiguration)
     }
 
