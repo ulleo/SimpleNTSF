@@ -1,0 +1,182 @@
+import Foundation
+
+private final class TestLoginItem: LoginItem {
+    private var current: LoginItemStatus = .notRegistered
+    var slowStatus = false
+    var status: LoginItemStatus {
+        get {
+            if slowStatus { Thread.sleep(forTimeInterval: 0.05) }
+            return current
+        }
+        set { current = newValue }
+    }
+    var registrationError: Error?
+    var onRegister: (() -> Void)?
+    var registeredStatus: LoginItemStatus = .enabled
+    func register() throws {
+        if let error = registrationError {
+            if registeredStatus == .requiresApproval { status = .requiresApproval }
+            throw error
+        }
+        status = registeredStatus
+        onRegister?()
+    }
+    func unregister() throws { status = .notRegistered }
+}
+
+@main
+struct LoginTaskTests {
+    static func main() throws {
+        if CommandLine.arguments.count == 2 {
+            let directory = URL(fileURLWithPath: CommandLine.arguments[1])
+            let item = TestLoginItem()
+            item.status = .enabled
+            item.slowStatus = true
+            let task = LoginTask(directory: directory, item: item, session: { "fourth" })
+            let action = task.launch(arguments: ["--mount-at-login"], launchedByAgent: true) {
+                // Simulate process death as soon as the first operation has been sent.
+                _exit(42)
+            }
+            precondition(action == .exit)
+            return
+        }
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let item = TestLoginItem()
+        var session = "first"
+        func login() -> LoginTask {
+            LoginTask(directory: directory, item: item, session: { session })
+        }
+
+        var runs = 0
+        func startAgent() {
+            let action = login().launch(arguments: ["--mount-at-login"], launchedByAgent: true) { runs += 1 }
+            precondition(action == .exit, "a login agent must return without opening a window")
+        }
+        precondition(!login().setting().isOn)
+        startAgent()
+        precondition(login().setEnabled(true).isOn)
+        startAgent()
+        precondition(login().setEnabled(true).isOn)
+        startAgent()
+        precondition(runs == 0, "registering and re-registering must not start a task")
+        session = "second"
+        startAgent()
+        startAgent()
+        precondition(runs == 1, "a new login must start exactly one task")
+        print("PASS: automatic mounting defaults off and starts once on the next login")
+        session = "third"
+        let manual = login().launch(arguments: [], launchedByAgent: false) { runs += 1 }
+        precondition(manual == .openWindow && runs == 1, "opening SimpleNTFS must only show the window")
+        let command = login().launch(arguments: ["--mount-at-login"], launchedByAgent: false) { runs += 1 }
+        precondition(command == .exit && runs == 1, "an argument alone must not impersonate login")
+        _ = login().setting()
+        startAgent()
+        precondition(runs == 2, "manual launch and reading status must not consume a login")
+        print("PASS: only the launch agent enters the one-shot background task")
+        func restart() throws -> Process {
+            let process = Process()
+            process.executableURL = URL(fileURLWithPath: CommandLine.arguments[0])
+            process.arguments = [directory.path]
+            try process.run()
+            return process
+        }
+        let processes = try (0..<4).map { _ in try restart() }
+        processes.forEach { $0.waitUntilExit() }
+        let retry = try restart()
+        retry.waitUntilExit()
+        precondition(processes.map(\.terminationStatus).sorted() == [0, 0, 0, 42] && retry.terminationStatus == 0,
+                     "concurrent starts and restarting a crashed task must not replay the first operation")
+        print("PASS: one run survives contention and process restart without replay")
+        session = "fourth"
+        precondition(!login().setEnabled(false).isOn && item.status == .notRegistered,
+                     "turning off must remove the login item")
+        session = "fifth"
+        startAgent()
+        precondition(runs == 2 && !login().setting().isOn)
+        print("PASS: disabling prevents any task on the next login")
+        item.registrationError = CocoaError(.fileReadCorruptFile)
+        let failed = login().setEnabled(true)
+        guard case .failure(let message) = failed.status else { fatalError("missing registration error") }
+        precondition(!failed.isOn && message.contains("注册失败"))
+        session = "sixth"
+        item.status = .enabled
+        startAgent()
+        precondition(runs == 2 && !login().setting().isOn, "an unsuccessful registration must stay off")
+        print("PASS: registration failure is visible and does not turn on automatic mounting")
+        item.registrationError = nil
+        item.status = .notRegistered
+        item.registeredStatus = .requiresApproval
+        let pending = login().setEnabled(true)
+        precondition(pending.isOn && pending.status == .requiresApproval)
+        session = "seventh"
+        startAgent()
+        precondition(runs == 2)
+        item.status = .enabled
+        precondition(login().setting().status == .normal)
+        item.status = .requiresApproval
+        precondition(login().setting().status == .disabledBySystem)
+        item.status = .notRegistered
+        precondition(login().setting().status == .disabledBySystem)
+        print("PASS: pending approval is distinct from later revocation in System Settings")
+        item.status = .notRegistered
+        item.registrationError = CocoaError(.fileWriteNoPermission)
+        let denied = login().setEnabled(true)
+        precondition(denied.isOn && denied.status == .requiresApproval, "denied immediate launch must surface approval")
+        item.registrationError = nil
+        _ = login().setEnabled(false)
+        item.registeredStatus = .notFound
+        let missing = login().setEnabled(true)
+        guard case .failure = missing.status else { fatalError("unable to find registered service") }
+        precondition(!missing.isOn, "registration must be verified")
+        print("PASS: registration follows the actual system status")
+        item.registeredStatus = .enabled
+        let completed = DispatchSemaphore(value: 0)
+        let immediate = login()
+        item.onRegister = {
+            DispatchQueue.global().async {
+                let action = immediate.launch(arguments: ["--mount-at-login"], launchedByAgent: true) {
+                    fatalError("registering must not start an operation")
+                }
+                precondition(action == .exit)
+                completed.signal()
+            }
+            precondition(completed.wait(timeout: .now() + 2) == .success,
+                         "an immediate registration launch must return without waiting for registration to finish")
+        }
+        precondition(login().setEnabled(true).isOn && runs == 2)
+        item.onRegister = nil
+        _ = login().setEnabled(false)
+        print("PASS: starting during registration returns immediately without running the task")
+        var loaded = false
+        let template = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
+            .appendingPathComponent("Resources/com.local.simplentfs.login.plist")
+        let plist = directory.appendingPathComponent("LaunchAgents/com.local.simplentfs.login.plist")
+        let executable = directory.appendingPathComponent("Simple NTFS.app/Contents/MacOS/SimpleNTFS")
+        let legacy = LegacyLoginItem(plist: plist, template: template, executable: executable) { path, arguments, _ in
+            precondition(path == "/bin/launchctl")
+            let domain = "gui/\(getuid())"
+            let service = domain + "/com.local.simplentfs.login"
+            switch arguments {
+            case ["bootstrap", domain, plist.path]: loaded = true
+            case ["bootout", service]: loaded = false
+            case ["print", service]: return CommandResult(outcome: .exited(loaded ? 0 : 113))
+            default: fatalError("unexpected launchctl arguments: \(arguments)")
+            }
+            return CommandResult(outcome: .exited(0))
+        }
+        let olderMac = LoginTask(directory: directory, item: legacy, session: { session })
+        precondition(olderMac.setEnabled(true).isOn && loaded)
+        let properties = try PropertyListSerialization.propertyList(from: Data(contentsOf: plist), format: nil) as! [String: Any]
+        precondition(properties["Program"] as? String == executable.path && properties["BundleProgram"] == nil)
+        precondition(properties["RunAtLoad"] as? Bool == true && properties["KeepAlive"] == nil)
+        let arguments = properties["ProgramArguments"] as! [String]
+        let environment = properties["EnvironmentVariables"] as! [String: String]
+        session = "eighth"
+        let action = olderMac.launch(arguments: Array(arguments.dropFirst()),
+                                     launchedByAgent: environment["SIMPLENTFS_LOGIN_AGENT"] == "1") { runs += 1 }
+        precondition(action == .exit && runs == 3)
+        precondition(!olderMac.setEnabled(false).isOn && !loaded && !FileManager.default.fileExists(atPath: plist.path))
+        print("PASS: the macOS 12 user agent uses the same one-shot task and unregisters cleanly")
+    }
+}
