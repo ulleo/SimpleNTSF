@@ -33,6 +33,10 @@ enum VolumeFileSystem: String, CaseIterable {
         return execute("/usr/bin/sudo", arguments, 15)
     }
 
+    static func unmount(device: String, execute: CommandExecuting) -> CommandResult {
+        execute("/usr/bin/sudo", ["-n", Constants.diskUtilPath, "unmount", "/dev/" + device], 10)
+    }
+
     static var requiredPermissionCommands: [String] {
         var commands: [String] = []
         for fileSystem in allCases where !commands.contains(fileSystem.mountExecutable) {
@@ -157,6 +161,7 @@ struct VolumeQuery {
         let now: () -> TimeInterval
         let sleep: (TimeInterval) -> Void
         let isCancelled: () -> Bool
+        let recheckDevice: String?
     }
 
     func identifyLoginVolumes(timing: LoginTiming, configuration: () -> LoginInventory) -> LoginInventory {
@@ -350,6 +355,12 @@ struct VolumeQuery {
                     read(device, timeout: remaining)
                 }
             }
+        }
+        // Other device queries can outlive this device's identity. Read the selected volume last,
+        // keeping its previous UUID as the constraint and the inventory for provenance checks.
+        if let device = login?.recheckDevice, seen.contains(device),
+           !inventory.issues.contains(where: { $0.device == device }) {
+            read(device)
         }
         return inventory
     }

@@ -422,6 +422,7 @@ struct LoginMountTests {
         try preserveMountUnlessAuthorized()
         try requireExactCommandPolicy()
         try recheckAfterPolicy()
+        try replaceWhileReadingAnotherVolume()
         try remountOnlySelectedVolume()
         try loginWithThreeConfiguredVolumes()
         try stopAfterFailedUnmount()
@@ -609,6 +610,27 @@ struct LoginMountTests {
         print("PASS: a policy query cannot authorize stale metadata, destinations or unavailable drivers")
     }
 
+    private static func replaceWhileReadingAnotherVolume() throws {
+        for mounted in [true, false] {
+            let login = try Login.forRemount()
+            if !mounted { login.details["disk20s1"]?["MountPoint"] = nil }
+            login.add(b, "disk21s1")
+            var scans = 0
+            login.onInfo = { [unowned login] device, _ in
+                guard device == "disk21s1" else { return }
+                scans += 1
+                if mounted ? !login.checks.isEmpty : scans > 1 {
+                    login.add(c, "disk20s1")
+                    login.details["disk20s1"]?["Internal"] = true
+                }
+            }
+            login.launch()
+            expect(login.commands.isEmpty && login.reports[0].issues.contains { $0.uuid == a && $0.message.contains("UUID") },
+                "a device replaced during preflight cannot receive a mount or unmount command")
+        }
+        print("PASS: the selected volume must still match after querying the other devices")
+    }
+
     private static func stopAfterFailedUnmount() throws {
         for timeout in [false, true] {
             let login = try Login.forRemount()
@@ -705,13 +727,21 @@ struct LoginMountTests {
     }
 
     private static func avoidStaleMountAfterUnmount() throws {
-        for change in ["replacement", "occupied", "removed"] {
+        for change in ["replacement", "occupied", "removed", "internal", "duplicate", "conflict", "driver gone", "new mount"] {
             let login = try Login.forRemount()
+            login.add(b, "disk21s1")
             login.onUnmount = { [unowned login] device in
                 login.details[device]?["MountPoint"] = nil
                 switch change {
                 case "replacement": login.details[device]?["VolumeUUID"] = b
                 case "occupied": try! Data([1]).write(to: URL(fileURLWithPath: login.remountPath + "/keep"))
+                case "internal": login.details[device]?["Internal"] = true
+                case "duplicate": login.add(a, "disk22s1")
+                case "conflict":
+                    try! "\(a):\(login.remountPath)\n\(b):\(login.remountPath)".write(
+                        to: login.config, atomically: true, encoding: .utf8)
+                case "driver gone": login.executables = []
+                case "new mount": login.details["disk21s1"]?["MountPoint"] = login.remountPath
                 default: try! FileManager.default.removeItem(at: login.config)
                 }
                 return CommandResult(outcome: .exited(0))
@@ -719,10 +749,12 @@ struct LoginMountTests {
             login.launch()
             let report = login.reports[0]
             let status = change == "replacement" ? "卷状态未确认" : "未挂载"
+            let reason = ["internal": "内置", "duplicate": "UUID 冲突", "conflict": "目标挂载点冲突",
+                          "driver gone": "挂载程序", "new mount": "占用"][change] ?? status
             expect(login.commands.count == 1 && report.operations.count == 1 &&
                 report.operations[0].unmountOutcome == .exited(0) && report.operations[0].mountOutcome == nil &&
                 !report.operations[0].operation.success && report.issues.count == 1 &&
-                ["卸载成功", "未执行挂载", status].allSatisfy(report.issues[0].message.contains),
+                ["卸载成功", "未执行挂载", status, reason].allSatisfy(report.issues[0].message.contains),
                 "do not issue a stale mount if the device, directory or configuration changes during unmount: \(change)")
         }
         print("PASS: a successful unmount cannot authorize a replacement device or stale destination")

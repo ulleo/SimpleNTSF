@@ -111,7 +111,9 @@ extension LoginRun {
                         return
                     }
                     guard !isCancelled() else { return }
-                    report.record(discovery.mount(disk, as: fileSystem, in: fresh, execute: execute))
+                    let result = discovery.mount(disk, as: fileSystem, execute: execute,
+                        isExecutable: isExecutable, report: &report)
+                    report.record(result)
                 }
             } catch {
                 report.issues.append(LoginIssue(uuid: candidate.uuid, message: "无法协调卷操作：" + error.localizedDescription))
@@ -124,7 +126,7 @@ extension LoginRun {
 private extension LoginVolumeDiscovery {
     func preflight(_ candidate: DiskInfo, isExecutable: (String) -> Bool,
                    report: inout LoginMountReport) -> (DiskInfo, VolumeFileSystem, LoginInventory)? {
-        let inventory = inspect()
+        let inventory = inspect(rechecking: candidate.device)
         guard !isCancelled() else { return nil }
         report.observe(inventory)
         let fresh = inventory.checkedForLogin()
@@ -150,15 +152,14 @@ private extension LoginVolumeDiscovery {
     }
 
     // Once the first command starts, finish this volume even if the setting changes.
-    func mount(_ disk: DiskInfo, as fileSystem: VolumeFileSystem, in fresh: LoginInventory,
-               execute: CommandExecuting) -> LoginVolumeResult {
+    func mount(_ disk: DiskInfo, as fileSystem: VolumeFileSystem, execute: CommandExecuting,
+               isExecutable: (String) -> Bool, report: inout LoginMountReport) -> LoginVolumeResult {
         var unmountOutcome: CommandOutcome?
         if disk.canUnmount {
-            let args = ["-n", Constants.diskUtilPath, "unmount", "/dev/" + disk.device]
-            let unmount = execute("/usr/bin/sudo", args, 10)
+            let unmount = VolumeFileSystem.unmount(device: disk.device, execute: execute)
             unmountOutcome = unmount.outcome
-            let actual = readState(of: disk)
             func stopped(_ reason: String) -> LoginVolumeResult {
+                let actual = readState(of: disk)
                 let prefix = unmount.success ? "卸载成功；未执行挂载：" : "卸载失败："
                 let result = VolumeOperationResult(operation: .remount, commandSucceeded: false,
                     commandMessage: prefix + reason, queryState: actual.queryState, commandOutcome: unmount.outcome,
@@ -166,11 +167,23 @@ private extension LoginVolumeDiscovery {
                 return LoginVolumeResult(actual: actual, operation: result, unmountOutcome: unmount.outcome, mountOutcome: nil)
             }
             guard unmount.success else { return stopped(unmount.operationFailureMessage) }
-            // The device name or the target may have been reused while diskutil was running.
-            guard actual.canMount else { return stopped("无法确认原卷已卸载") }
-            guard readConfiguration().targets.contains(where: { $0.uuid == disk.uuid && $0.path == disk.mountPoint })
+            // Finish this volume on disable, but never reuse pre-unmount identity or conflict checks.
+            var finishing = self
+            finishing.isCancelled = { false }
+            let inventory = finishing.inspect(rechecking: disk.device)
+            report.observe(inventory)
+            let fresh = inventory.checkedForLogin()
+            if let issue = fresh.issues.first(where: { $0.uuid == disk.uuid || $0.uuid == nil }) {
+                return stopped(issue.message)
+            }
+            if fresh.skipped[disk.uuid] == .internalVolume { return stopped("已识别为内置卷") }
+            guard fresh.targets.contains(where: { $0.uuid == disk.uuid && $0.path == disk.mountPoint })
                 else { return stopped("挂载配置已变化或无法读取") }
-            do { try fresh.prepareTarget(for: disk) }
+            guard let current = fresh.candidates.first(where: { $0.uuid == disk.uuid }),
+                  current.device == disk.device, current.fileSystemType == disk.fileSystemType, current.canMount
+                else { return stopped("无法确认原设备、文件系统及卸载状态") }
+            guard isExecutable(fileSystem.mountExecutable) else { return stopped("挂载程序不可用") }
+            do { try fresh.prepareTarget(for: current) }
             catch { return stopped(error.localizedDescription) }
         }
         let command = fileSystem.mount(device: disk.device, target: disk.mountPoint, execute: execute)

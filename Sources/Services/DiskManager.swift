@@ -514,8 +514,7 @@ class DiskManager: ObservableObject {
         do { detail = try VolumeQuery(execute: executeCommand).details(identifier: uuid) }
         catch let failure as VolumeQueryFailure { return OperationExecution(success: false, message: failure.message) }
         catch { return OperationExecution(success: false, message: error.localizedDescription) }
-        let args = ["-n", Constants.diskUtilPath, "unmount", "/dev/" + detail.device]
-        let result = executeCommand("/usr/bin/sudo", args, 10)
+        let result = VolumeFileSystem.unmount(device: detail.device, execute: executeCommand)
         return operationExecution(result, command: Constants.diskUtilPath, successMessage: "卸载成功！")
     }
 
