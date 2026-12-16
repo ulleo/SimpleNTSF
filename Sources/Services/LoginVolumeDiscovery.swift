@@ -68,17 +68,19 @@ struct LoginVolumeDiscovery {
         var seen = Set<String>()
         for entry in entries where !seen.contains(entry.uuid) {
             do {
+                // Match the window's first valid record before applying stricter login safety rules.
+                _ = try MountPoint.normalize(entry.mountPoint)
+                seen.insert(entry.uuid)
+                result.issues.removeAll { $0.uuid == entry.uuid }
                 let path = try MountPoint.normalize(entry.mountPoint, requireExistingLinks: true)
                 result.configuredPathByUUID[entry.uuid] = entry.mountPoint
                 result.targets.append((entry.uuid, path))
-                seen.insert(entry.uuid)
             } catch {
                 if !result.issues.contains(where: { $0.uuid == entry.uuid }) {
                     result.issues.append(LoginIssue(uuid: entry.uuid, message: "目标挂载点无效：" + error.localizedDescription))
                 }
             }
         }
-        result.issues.removeAll { $0.uuid.map(seen.contains) == true }
         return result
     }
 }

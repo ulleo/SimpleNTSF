@@ -384,7 +384,7 @@ class DiskManager: ObservableObject {
             DispatchQueue.main.async { self.startOperation(uuid: uuid, operation: operation, batchStep: batchStep, completion: completion) }
             return
         }
-        let uuid = canonicalUUID(uuid)
+        let uuid = Self.canonicalUUID(uuid)
         let disk = disks.first { $0.uuid == uuid }
         let rejection: String?
         if isBatchOperating && batchStep == nil { rejection = "批量操作进行中，请稍后重试" }
@@ -534,7 +534,7 @@ class DiskManager: ObservableObject {
         guard Thread.isMainThread else {
             return DispatchQueue.main.sync { self.addDisk(uuid: uuid, mountPoint: mountPoint) }
         }
-        let uuid = canonicalUUID(uuid)
+        let uuid = Self.canonicalUUID(uuid)
         guard Self.isValidUUID(uuid) else {
             return (false, "无效的 UUID 格式，请使用类似 E0719CA3-71B2-12E0-A9E0-12B4EA12B4C2 的格式")
         }
@@ -575,7 +575,7 @@ class DiskManager: ObservableObject {
         guard Thread.isMainThread else {
             return DispatchQueue.main.sync { self.updateMountPoint(uuid: uuid, newMountPoint: newMountPoint) }
         }
-        let uuid = canonicalUUID(uuid)
+        let uuid = Self.canonicalUUID(uuid)
         let resolvedMountPoint: String
         do { resolvedMountPoint = try MountPoint.normalize(newMountPoint) }
         catch { return (false, error.localizedDescription) }
@@ -616,7 +616,7 @@ class DiskManager: ObservableObject {
         guard Thread.isMainThread else {
             return DispatchQueue.main.sync { self.deleteDisk(uuid: uuid) }
         }
-        let uuid = canonicalUUID(uuid)
+        let uuid = Self.canonicalUUID(uuid)
         fileLock.lock()
         defer { fileLock.unlock() }
         
@@ -635,14 +635,14 @@ class DiskManager: ObservableObject {
             return false
         }
     }
-    private func canonicalUUID(_ uuid: String) -> String { uuid.uppercased() }
+    private static func canonicalUUID(_ uuid: String) -> String { uuid.uppercased() }
 
     /// UUID formatting is flexible; the target after the separator retains its actual path bytes.
     static func configurationEntry(_ rawLine: String) -> (uuid: String, mountPoint: String)? {
         let line = rawLine.hasSuffix("\r") ? String(rawLine.dropLast()) : rawLine
         guard !line.trimmingCharacters(in: .whitespaces).hasPrefix("#"),
               let separator = line.firstIndex(of: ":") else { return nil }
-        let uuid = line[..<separator].trimmingCharacters(in: .whitespaces).uppercased()
+        let uuid = canonicalUUID(line[..<separator].trimmingCharacters(in: .whitespaces))
         guard isValidUUID(uuid) else { return nil }
         let path = line[line.index(after: separator)...].drop(while: { $0 == " " || $0 == "\t" })
         return (uuid, String(path))

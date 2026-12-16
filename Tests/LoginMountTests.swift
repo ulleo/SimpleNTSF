@@ -271,6 +271,16 @@ struct LoginMountTests {
             "the queued volume's latest identity, conflicts and unsafe paths must be reported")
         print("PASS: each queued device must still match and use a freshly checked configuration")
 
+        let broken = try Login.forRemount()
+        try FileManager.default.createSymbolicLink(atPath: broken.root.path + "/alias", withDestinationPath: "missing")
+        try "\(a):invalid\n\(a.lowercased()):\(broken.root.path)/alias\n\(a):\(broken.remountPath)".write(
+            to: broken.config, atomically: true, encoding: .utf8)
+        broken.launch()
+        expect(broken.commands.isEmpty && broken.checks.isEmpty && broken.reports[0].issues.map(\.uuid) == [a] &&
+            broken.reports[0].issues[0].message.contains("符号链接"),
+            "a dangling link selected by the existing configuration rules cannot redirect login to a later target")
+        print("PASS: login preserves the first valid configuration even if its symlink fails automatic checks")
+
         let partial = Login()
         let partialPath = partial.root.path
         let entries = [a, b, c, d, e].map { "\($0):\(partialPath)/\($0)" } + ["\(e.lowercased()):\(partialPath)/Duplicate"]
