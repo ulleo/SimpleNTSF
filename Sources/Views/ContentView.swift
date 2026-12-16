@@ -9,6 +9,8 @@ struct ContentView: View {
     @State private var newUUID = ""
     @State private var newMountPoint = ""
     @State private var notice: OperationNotice?
+    @EnvironmentObject private var login: LoginPreferences
+    @State private var loginNotice: LoginNotice?
     @State private var editingDisk: DiskInfo?
     @State private var showingDeleteConfirm = false
     @State private var deletingDisk: DiskInfo?
@@ -112,6 +114,14 @@ struct ContentView: View {
             .padding(.top).padding(.bottom, 10)
             
             Divider()
+
+            if let pending = loginNotice {
+                OperationNoticeView(notice: OperationNotice(message: "登录后自动挂载异常\n" + pending.message, isError: true),
+                                    onDismiss: { loginNotice = nil })
+                    .padding(.horizontal)
+                    .padding(.top, 10)
+                    .onAppear { login.didPresent(pending) }
+            }
 
             if let notice = notice {
                 OperationNoticeView(notice: notice, onDismiss: { self.notice = nil })
@@ -292,6 +302,7 @@ struct ContentView: View {
             }
         } message: { Text("确定要从配置列表中删除此硬盘吗？") }
         .onAppear {
+            if let pending = login.openWindow() { loginNotice = pending }
             checkPasswordFreeStatus()
             self.refreshWithCompletion()
         }

@@ -25,13 +25,18 @@ struct LoginTask {
 
     private var stateURL: URL { directory.appendingPathComponent("login.plist") }
 
-    private func locked<T>(_ name: String = "login.lock", wait: Bool = true, _ body: () throws -> T) throws -> T {
+    private func lock(_ name: String, wait: Bool = true) throws -> FileHandle {
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true,
                                                 attributes: [.posixPermissions: 0o700])
         let flags = O_CREAT | O_RDWR | O_EXLOCK | O_CLOEXEC | O_NOFOLLOW
         let fd = open(directory.appendingPathComponent(name).path, wait ? flags : flags | O_NONBLOCK, 0o600)
         guard fd >= 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
-        defer { close(fd) }
+        return FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+    }
+
+    private func locked<T>(_ name: String = "login.lock", _ body: () throws -> T) throws -> T {
+        let file = try lock(name)
+        defer { try? file.close() }
         return try body()
     }
 
@@ -122,38 +127,85 @@ struct LoginTask {
         return setting()
     }
 
-    func launch(arguments: [String], launchedByAgent: Bool, run: (LoginRun) -> Void) -> Action {
-        guard arguments.first == "--mount-at-login" else { return .openWindow }
-        guard launchedByAgent, (try? read().isOn) == true else { return .exit }
-        try? locked("login-run.lock", wait: false) {
-            let claimed = try locked { () -> LoginRun? in
-                var state = try read()
-                guard state.isOn, let current = session(), state.session != current, item.status == .enabled else { return nil }
-                // Commit the claim before the first operation, even if this process never returns.
-                state.session = current
-                state.approved = true
-                let id = UUID()
-                state.run = id
+    static func opensWindow(arguments: [String]) -> Bool {
+        arguments.first != "--mount-at-login"
+    }
+
+    private func begin(arguments: [String], launchedByAgent: Bool) -> (Action, LoginRun?) {
+        if Self.opensWindow(arguments: arguments) { return (.openWindow, nil) }
+        guard launchedByAgent, (try? read().isOn) == true,
+              let lease = try? lock("login-run.lock", wait: false) else { return (.exit, nil) }
+        let claimed = try? locked { () -> LoginRun? in
+            var state = try read()
+            guard state.isOn, let current = session(), state.session != current, item.status == .enabled else { return nil }
+            // Commit the claim before the first operation, even if this process never returns.
+            state.session = current
+            state.approved = true
+            let id = UUID()
+            state.run = id
+            try save(state)
+            return LoginRun(directory: directory, id: id, lease: lease)
+        }
+        return (.exit, claimed)
+    }
+
+    private func finish(_ run: LoginRun) {
+        defer { try? run.lease.close() }
+        try? locked {
+            var state = try read()
+            if state.run == run.id {
+                state.run = nil
                 try save(state)
-                return LoginRun(directory: directory, id: id)
-            }
-            guard let claimed = claimed else { return }
-            run(claimed)
-            try locked {
-                var state = try read()
-                if state.run == claimed.id {
-                    state.run = nil
-                    try save(state)
-                }
             }
         }
-        return .exit
+    }
+
+    func launch(arguments: [String], launchedByAgent: Bool, run: (LoginRun) -> Void) -> Action {
+        let (action, claim) = begin(arguments: arguments, launchedByAgent: launchedByAgent)
+        guard let claim = claim else { return action }
+        defer { finish(claim) }
+        run(claim)
+        return action
+    }
+
+    func launch(arguments: [String], launchedByAgent: Bool, notifications: LoginNotifications,
+                mount: (LoginRun) -> LoginMountReport) async -> Action {
+        let (action, claim) = begin(arguments: arguments, launchedByAgent: launchedByAgent)
+        guard let claim = claim else { return action }
+        // Keep the run lock during submission without holding the settings lock or blocking the main queue.
+        defer { finish(claim) }
+        guard let notice = LoginNotice(report: mount(claim)) else { return action }
+        if await notifications.canSubmit(), (try? await notifications.submit(notice.message)) != nil {
+            return action
+        }
+        do {
+            try locked("login-notice.lock") {
+                try PropertyListEncoder().encode(notice).write(to: noticeURL, options: .atomic)
+            }
+        } catch {
+            NSLog("无法保存登录挂载异常汇总：%@", error.localizedDescription)
+        }
+        return action
+    }
+
+    private var noticeURL: URL { directory.appendingPathComponent("login-notice.plist") }
+
+    func pendingNotice() -> LoginNotice? {
+        try? PropertyListDecoder().decode(LoginNotice.self, from: Data(contentsOf: noticeURL))
+    }
+
+    func didPresent(_ notice: LoginNotice) {
+        try? locked("login-notice.lock") {
+            // A new login may have replaced the pending result while this window was opening.
+            if pendingNotice()?.id == notice.id { try FileManager.default.removeItem(at: noticeURL) }
+        }
     }
 }
 
 struct LoginRun {
     let directory: URL
     fileprivate let id: UUID
+    fileprivate let lease: FileHandle
 
     func isCancelled() -> Bool {
         LoginTask.currentRun(in: directory) != id
