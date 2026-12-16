@@ -272,9 +272,32 @@ class DiskManager: ObservableObject {
         return nil
     }
 
+    private enum Admission {
+        case accepted(VolumeClaim)
+        case rejected(String)
+    }
+
+    private func admitManual(uuid: String) -> Admission {
+        let directory = URL(fileURLWithPath: configPath).deletingLastPathComponent()
+        do {
+            guard let claim = try VolumeClaim(uuid: uuid, directory: directory) else {
+                return .rejected("该卷正在操作中，请稍后重试")
+            }
+            try claim.recordManual()
+            return .accepted(claim)
+        } catch {
+            return .rejected("无法协调卷操作：" + error.localizedDescription)
+        }
+    }
+
     func performBatch(operation: VolumeOperation, completion: @escaping (BatchOperationResult) -> Void = { _ in }) {
+        performBatch(operation: operation, onBusy: { _ in }, completion: completion)
+    }
+
+    func performBatch(operation: VolumeOperation, onBusy: @escaping (String) -> Void,
+                      completion: @escaping (BatchOperationResult) -> Void) {
         guard Thread.isMainThread else {
-            DispatchQueue.main.async { self.performBatch(operation: operation, completion: completion) }
+            DispatchQueue.main.async { self.performBatch(operation: operation, onBusy: onBusy, completion: completion) }
             return
         }
         guard !isBatchOperating && operatingUUIDs.isEmpty else {
@@ -285,6 +308,18 @@ class DiskManager: ObservableObject {
         var results: [BatchVolumeResult] = []
         isBatchOperating = true
         batchResult = nil
+
+        // Decide at the user's request, before an earlier batch step can let a busy volume become free.
+        var admissions: [String: Admission] = [:]
+        var rejections: [String] = []
+        for target in targets where operationIneligibility(target, operation: operation) == nil {
+            let admission = admitManual(uuid: target.uuid)
+            admissions[target.uuid] = admission
+            if case .rejected(let message) = admission {
+                rejections.append((target.volumeName.isEmpty ? target.uuid : target.volumeName) + "：" + message)
+            }
+        }
+        if !rejections.isEmpty { onBusy(rejections.joined(separator: "\n")) }
 
         func finish() {
             self.isVerifyingBatch = true
@@ -300,6 +335,7 @@ class DiskManager: ObservableObject {
                 self.batchResult = result
                 self.isVerifyingBatch = false
                 self.isBatchOperating = false
+                for case .accepted(let claim) in admissions.values { claim.finishManual() }
                 completion(result)
             }
             // A configuration change or user refresh may already be waiting behind this batch.
@@ -318,7 +354,13 @@ class DiskManager: ObservableObject {
                     continue
                 }
                 let nextIndex = index + 1
-                self.startOperation(uuid: target.uuid, operation: operation, batchStep: true) { outcome in
+                if case .rejected(let message) = admissions[target.uuid] {
+                    results.append(BatchVolumeResult(uuid: target.uuid, volumeName: target.volumeName,
+                        status: .failed, message: message, operationResult: nil))
+                    index += 1
+                    continue
+                }
+                self.startOperation(uuid: target.uuid, operation: operation, batchStep: admissions[target.uuid]) { outcome in
                     results.append(BatchVolumeResult(uuid: target.uuid, volumeName: target.volumeName,
                         status: outcome.success ? .succeeded : .failed, message: outcome.message, operationResult: outcome))
                     next(nextIndex)
@@ -333,10 +375,10 @@ class DiskManager: ObservableObject {
     /// The operation remains busy until its actual volume state has been queried and published.
     func performOperation(uuid: String, operation: VolumeOperation,
                           completion: @escaping (VolumeOperationResult) -> Void = { _ in }) {
-        startOperation(uuid: uuid, operation: operation, batchStep: false, completion: completion)
+        startOperation(uuid: uuid, operation: operation, batchStep: nil, completion: completion)
     }
 
-    private func startOperation(uuid: String, operation: VolumeOperation, batchStep: Bool,
+    private func startOperation(uuid: String, operation: VolumeOperation, batchStep: Admission?,
                                 completion: @escaping (VolumeOperationResult) -> Void) {
         guard Thread.isMainThread else {
             DispatchQueue.main.async { self.startOperation(uuid: uuid, operation: operation, batchStep: batchStep, completion: completion) }
@@ -345,7 +387,7 @@ class DiskManager: ObservableObject {
         let uuid = canonicalUUID(uuid)
         let disk = disks.first { $0.uuid == uuid }
         let rejection: String?
-        if isBatchOperating && !batchStep { rejection = "批量操作进行中，请稍后重试" }
+        if isBatchOperating && batchStep == nil { rejection = "批量操作进行中，请稍后重试" }
         else if operatingUUIDs.contains(uuid) { rejection = "该卷正在操作中，请稍后重试" }
         else { rejection = operationIneligibility(disk, operation: operation)?.message(forBatch: false) }
         if let rejection = rejection {
@@ -354,6 +396,14 @@ class DiskManager: ObservableObject {
             return
         }
         guard let disk = disk else { return }
+        let claim: VolumeClaim
+        switch batchStep ?? admitManual(uuid: uuid) {
+        case .accepted(let acquired): claim = acquired
+        case .rejected(let reason):
+            completion(VolumeOperationResult(operation: operation, commandSucceeded: false,
+                commandMessage: reason, queryState: disk.queryState))
+            return
+        }
         operatingUUIDs.insert(uuid)
         operationResults.removeValue(forKey: uuid)
         configurationRevision += 1
@@ -385,6 +435,7 @@ class DiskManager: ObservableObject {
                 self.operationResults[uuid] = result
                 self.configurationRevision += 1
                 self.operatingUUIDs.remove(uuid)
+                if batchStep == nil { claim.finishManual() }
                 completion(result)
                 if self.operatingUUIDs.isEmpty && self.refreshDeferred { self.beginRefresh() }
             }

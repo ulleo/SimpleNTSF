@@ -306,7 +306,9 @@ struct ContentView: View {
     }
 
     private func runBatch(operation: VolumeOperation) {
-        manager.performBatch(operation: operation) { result in
+        manager.performBatch(operation: operation, onBusy: { message in
+            notice = OperationNotice(message: message, isError: true)
+        }) { result in
             notice = OperationNotice(message: result.message, isError: result.hasFailures)
         }
     }
