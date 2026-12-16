@@ -101,6 +101,8 @@ struct ContentView: View {
                         .multilineTextAlignment(.center)
                 }
 
+                LoginToggle()
+
                 if permissionSetup.isConfiguring {
                     Text("正在等待管理员授权…").font(.caption).foregroundColor(.secondary)
                 } else if let result = permissionSetup.result {

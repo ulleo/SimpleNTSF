@@ -1,0 +1,105 @@
+import Foundation
+import Security
+import ServiceManagement
+
+private let agentLabel = "com.local.simplentfs.login"
+
+extension LoginTask {
+    static var system: LoginTask {
+        let home = FileManager.default.homeDirectoryForCurrentUser
+        let name = agentLabel + ".plist"
+        let plist = home.appendingPathComponent("Library/LaunchAgents/" + name)
+        let item: LoginItem
+        // A macOS upgrade can leave the user's previous LaunchAgent installed.
+        if #available(macOS 13.0, *), !FileManager.default.fileExists(atPath: plist.path) {
+            item = AppLoginItem(service: .agent(plistName: name))
+        } else {
+            item = LegacyLoginItem(
+                plist: plist,
+                template: Bundle.main.bundleURL.appendingPathComponent("Contents/Library/LaunchAgents/" + name),
+                executable: Bundle.main.executableURL,
+                command: { CommandRunner().run(executable: $0, arguments: $1, timeout: $2) }
+            )
+        }
+        return LoginTask(directory: home.appendingPathComponent(Constants.configDirName),
+                         item: item, session: currentSession)
+    }
+
+    private static func currentSession() -> String? {
+        // Security session IDs distinguish graphical logins but may repeat after reboot.
+        var id: SecuritySessionId = 0
+        var attributes: SessionAttributeBits = []
+        var boot = [CChar](repeating: 0, count: 64)
+        var size = boot.count
+        guard SessionGetInfo(callerSecuritySession, &id, &attributes) == errSecSuccess,
+              attributes.contains(.sessionHasGraphicAccess),
+              sysctlbyname("kern.bootsessionuuid", &boot, &size, nil, 0) == 0,
+              let uuid = UUID(uuidString: String(cString: boot)) else { return nil }
+        return "\(uuid.uuidString)-\(id)"
+    }
+}
+
+@available(macOS 13.0, *)
+private struct AppLoginItem: LoginItem {
+    let service: SMAppService
+
+    var status: LoginItemStatus {
+        switch service.status {
+        case .enabled: return .enabled
+        case .requiresApproval: return .requiresApproval
+        case .notRegistered: return .notRegistered
+        case .notFound: return .notFound
+        @unknown default: return .notFound
+        }
+    }
+
+    func register() throws { try service.register() }
+    func unregister() throws { try service.unregister() }
+}
+
+struct LegacyLoginItem: LoginItem {
+    let plist: URL
+    let template: URL
+    let executable: URL?
+    let command: CommandExecuting
+    private var domain: String { "gui/\(getuid())" }
+    private var service: String { domain + "/" + agentLabel }
+
+    private func launchctl(_ arguments: [String]) -> CommandResult {
+        command("/bin/launchctl", arguments, 5)
+    }
+
+    var status: LoginItemStatus {
+        guard FileManager.default.fileExists(atPath: plist.path) else { return .notRegistered }
+        return launchctl(["print", service]).success ? .enabled : .disabled
+    }
+
+    func register() throws {
+        guard let executable = executable,
+              var properties = try PropertyListSerialization.propertyList(from: Data(contentsOf: template),
+                                                                          format: nil) as? [String: Any]
+        else { throw CocoaError(.fileReadCorruptFile) }
+        properties.removeValue(forKey: "BundleProgram")
+        properties["Program"] = executable.path
+        let data = try PropertyListSerialization.data(fromPropertyList: properties, format: .xml, options: 0)
+        try FileManager.default.createDirectory(at: plist.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try data.write(to: plist, options: [.withoutOverwriting])
+        let result = launchctl(["bootstrap", domain, plist.path])
+        if !result.success {
+            try? FileManager.default.removeItem(at: plist)
+            throw failure(result)
+        }
+    }
+
+    func unregister() throws {
+        if status == .enabled {
+            let result = launchctl(["bootout", service])
+            if !result.success { throw failure(result) }
+        }
+        try FileManager.default.removeItem(at: plist)
+    }
+
+    private func failure(_ result: CommandResult) -> Error {
+        NSError(domain: agentLabel, code: 1, userInfo: [NSLocalizedDescriptionKey: result.message])
+    }
+}

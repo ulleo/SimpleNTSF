@@ -43,5 +43,10 @@ cat > "$APP_BUNDLE/Contents/Info.plist" << PLIST
 </dict>
 </plist>
 PLIST
+agent="com.local.simplentfs.login.plist"
+mkdir -p "$APP_BUNDLE/Contents/Library/LaunchAgents"
+cp "$SCRIPT_DIR/Resources/$agent" "$APP_BUNDLE/Contents/Library/LaunchAgents/$agent"
+# SMAppService needs the executable, Info.plist and embedded agent signed as a bundle.
+codesign --force --sign - "$APP_BUNDLE"
 
 echo "✅ 编译完成：$APP_BUNDLE"
