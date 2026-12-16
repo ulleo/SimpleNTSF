@@ -114,8 +114,17 @@ struct LoginTaskTests {
         precondition(runs == 2)
         item.status = .enabled
         precondition(login().setting().status == .normal)
+        startAgent()
+        precondition(runs == 2, "late approval cannot start a task in an already skipped session")
+        session = "seventh-disabled"
         item.status = .requiresApproval
         precondition(login().setting().status == .disabledBySystem)
+        item.status = .enabled
+        startAgent()
+        precondition(runs == 2, "a disabled login observed in the window cannot run after re-approval")
+        session = "seventh-enabled"
+        startAgent()
+        precondition(runs == 3, "an enabled item can still start at the next login")
         item.status = .notRegistered
         precondition(login().setting().status == .disabledBySystem)
         print("PASS: pending approval is distinct from later revocation in System Settings")
@@ -144,7 +153,7 @@ struct LoginTaskTests {
             precondition(completed.wait(timeout: .now() + 2) == .success,
                          "an immediate registration launch must return without waiting for registration to finish")
         }
-        precondition(login().setEnabled(true).isOn && runs == 2)
+        precondition(login().setEnabled(true).isOn && runs == 3)
         item.onRegister = nil
         _ = login().setEnabled(false)
         print("PASS: starting during registration returns immediately without running the task")
@@ -175,7 +184,7 @@ struct LoginTaskTests {
         session = "eighth"
         let action = olderMac.launch(arguments: Array(arguments.dropFirst()),
                                      launchedByAgent: environment["SIMPLENTFS_LOGIN_AGENT"] == "1") { _ in runs += 1 }
-        precondition(action == .exit && runs == 3)
+        precondition(action == .exit && runs == 4)
         precondition(!olderMac.setEnabled(false).isOn && !loaded && !FileManager.default.fileExists(atPath: plist.path))
         print("PASS: the macOS 12 user agent uses the same one-shot task and unregisters cleanly")
     }
