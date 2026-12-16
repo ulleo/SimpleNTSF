@@ -11,6 +11,8 @@ final class LoginPreferences: ObservableObject {
     private let task: () -> LoginTask
     private let notifications: LoginNotifications
     private var openedWindow = false
+    private var disabling = false
+    private var terminationReply: (() -> Void)?
 
     init(task: @escaping () -> LoginTask = { .system }, notifications: LoginNotifications = SystemLoginNotifications()) {
         self.task = task
@@ -27,12 +29,19 @@ final class LoginPreferences: ObservableObject {
         task().didPresent(notice)
     }
 
+    func deferTerminationIfNeeded(_ reply: @escaping () -> Void) -> Bool {
+        guard disabling else { return false }
+        terminationReply = reply
+        return true
+    }
+
     func refresh() { update(enabled: nil) }
 
     func setEnabled(_ enabled: Bool) { update(enabled: enabled) }
 
     private func update(enabled: Bool?) {
         guard !updating else { return }
+        disabling = enabled == false
         updating = true
         explainingNotifications = enabled == true
         DispatchQueue.global(qos: .userInitiated).async { [task] in
@@ -46,7 +55,10 @@ final class LoginPreferences: ObservableObject {
                     self.notificationWarning = nil
                 }
                 self.explainingNotifications = false
+                self.disabling = false
                 self.updating = false
+                self.terminationReply?()
+                self.terminationReply = nil
             }
         }
     }

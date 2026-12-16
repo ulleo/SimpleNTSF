@@ -22,12 +22,11 @@ enum SimpleNTFSMain {
 
 struct SimpleNTFSApp: App {
     @NSApplicationDelegateAdaptor(AppDelegate.self) var appDelegate
-    @StateObject private var login = LoginPreferences()
     
     var body: some Scene {
         WindowGroup {
             ContentView()
-                .environmentObject(login)
+                .environmentObject(appDelegate.login)
                 .frame(minWidth: 900, minHeight: 500)
         }
         .commands {
@@ -41,7 +40,15 @@ struct SimpleNTFSApp: App {
     }
 }
 
+@MainActor
 class AppDelegate: NSObject, NSApplicationDelegate {
+    let login = LoginPreferences()
+
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        let deferred = login.deferTerminationIfNeeded { sender.reply(toApplicationShouldTerminate: true) }
+        return deferred ? .terminateLater : .terminateNow
+    }
+
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
         return true
     }

@@ -214,6 +214,7 @@ struct LoginNotificationTests {
         try delayed.configure(["\(a):\(delayed.root.path)/A"])
         let window = LoginPreferences(task: { delayed.task }, notifications: delayed.notifications)
         var responded = false
+        var terminationReplies = 0
         delayed.onUnregister = { [unowned window] in
             DispatchQueue.main.sync {
                 let message = window.openWindow()?.message
@@ -223,6 +224,11 @@ struct LoginNotificationTests {
         }
         delayed.notifications.onSubmit = { [unowned delayed, unowned window] in
             window.setEnabled(false)
+            let deferred = window.deferTerminationIfNeeded {
+                precondition(delayed.status == .notRegistered, "quit must wait for login item removal")
+                terminationReplies += 1
+            }
+            precondition(deferred && terminationReplies == 0, "immediate quit must be deferred during disable")
             for _ in 0..<500 where delayed.task.setting().isOn { try await Task.sleep(nanoseconds: 10_000_000) }
             precondition(!delayed.task.setting().isOn && delayed.status == .enabled && window.updating,
                          "disabling must publish cancellation but await the notification response")
@@ -232,7 +238,8 @@ struct LoginNotificationTests {
         await delayed.start("delayed response")
         precondition(responded, "login must wait for a submission callback on the main queue")
         for _ in 0..<500 where window.updating { try await Task.sleep(nanoseconds: 10_000_000) }
-        precondition(!window.updating && delayed.status == .notRegistered)
+        precondition(!window.updating && delayed.status == .notRegistered && terminationReplies == 1)
+        precondition(!window.deferTerminationIfNeeded { fatalError("no pending disable") })
         await delayed.start("disabled")
         precondition(delayed.commands == ["disk20s1"] && delayed.notifications.messages.count == 1)
         print("PASS: disabling waits for notification failure and persistence before unregister or exit")
