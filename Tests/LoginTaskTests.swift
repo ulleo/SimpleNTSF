@@ -33,7 +33,7 @@ struct LoginTaskTests {
             item.status = .enabled
             item.slowStatus = true
             let task = LoginTask(directory: directory, item: item, session: { "fourth" })
-            let action = task.launch(arguments: ["--mount-at-login"], launchedByAgent: true) {
+            let action = task.launch(arguments: ["--mount-at-login"], launchedByAgent: true) { _ in
                 // Simulate process death as soon as the first operation has been sent.
                 _exit(42)
             }
@@ -50,7 +50,7 @@ struct LoginTaskTests {
 
         var runs = 0
         func startAgent() {
-            let action = login().launch(arguments: ["--mount-at-login"], launchedByAgent: true) { runs += 1 }
+            let action = login().launch(arguments: ["--mount-at-login"], launchedByAgent: true) { _ in runs += 1 }
             precondition(action == .exit, "a login agent must return without opening a window")
         }
         precondition(!login().setting().isOn)
@@ -66,9 +66,9 @@ struct LoginTaskTests {
         precondition(runs == 1, "a new login must start exactly one task")
         print("PASS: automatic mounting defaults off and starts once on the next login")
         session = "third"
-        let manual = login().launch(arguments: [], launchedByAgent: false) { runs += 1 }
+        let manual = login().launch(arguments: [], launchedByAgent: false) { _ in runs += 1 }
         precondition(manual == .openWindow && runs == 1, "opening SimpleNTFS must only show the window")
-        let command = login().launch(arguments: ["--mount-at-login"], launchedByAgent: false) { runs += 1 }
+        let command = login().launch(arguments: ["--mount-at-login"], launchedByAgent: false) { _ in runs += 1 }
         precondition(command == .exit && runs == 1, "an argument alone must not impersonate login")
         _ = login().setting()
         startAgent()
@@ -135,7 +135,7 @@ struct LoginTaskTests {
         let immediate = login()
         item.onRegister = {
             DispatchQueue.global().async {
-                let action = immediate.launch(arguments: ["--mount-at-login"], launchedByAgent: true) {
+                let action = immediate.launch(arguments: ["--mount-at-login"], launchedByAgent: true) { _ in
                     fatalError("registering must not start an operation")
                 }
                 precondition(action == .exit)
@@ -174,7 +174,7 @@ struct LoginTaskTests {
         let environment = properties["EnvironmentVariables"] as! [String: String]
         session = "eighth"
         let action = olderMac.launch(arguments: Array(arguments.dropFirst()),
-                                     launchedByAgent: environment["SIMPLENTFS_LOGIN_AGENT"] == "1") { runs += 1 }
+                                     launchedByAgent: environment["SIMPLENTFS_LOGIN_AGENT"] == "1") { _ in runs += 1 }
         precondition(action == .exit && runs == 3)
         precondition(!olderMac.setEnabled(false).isOn && !loaded && !FileManager.default.fileExists(atPath: plist.path))
         print("PASS: the macOS 12 user agent uses the same one-shot task and unregisters cleanly")
