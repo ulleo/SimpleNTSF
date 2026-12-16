@@ -146,6 +146,7 @@ struct VolumeQuery {
     private struct Inventory {
         var order: [String] = []
         var uuids: [String: String] = [:]
+        var unidentifiedUUIDs = Set<String>()
         var details: [String: [String: Any]] = [:]
         var issues: [VolumeScanIssue] = []
         var physicalStores: [String: [String]] = [:]
@@ -169,6 +170,8 @@ struct VolumeQuery {
         guard !timing.isCancelled() else { return LoginInventory() }
         // Listing devices can take seconds. Match the completed snapshot against the latest saved targets.
         var result = configuration()
+        // An entry without a device still participates in target conflicts.
+        for uuid in inventory.unidentifiedUUIDs { result.devicesByUUID[uuid] = [] }
         for device in inventory.order {
             if let uuid = inventory.uuids[device] {
                 result.devicesByUUID[uuid, default: []].append(device)
@@ -182,6 +185,12 @@ struct VolumeQuery {
                 } else {
                     result.skipped[entry.uuid] = .offline
                 }
+                continue
+            }
+            if inventory.unidentifiedUUIDs.contains(entry.uuid) {
+                let reason = devices.isEmpty ? "卷缺少设备标识" : "相同卷 UUID 的记录缺少设备标识，无法排除冲突"
+                let issue = VolumeScanIssue(device: nil, failure: .malformed(reason))
+                result.issues.append(LoginIssue(uuid: entry.uuid, unconfirmed: issue))
                 continue
             }
             for device in devices {
@@ -221,15 +230,18 @@ struct VolumeQuery {
         var inventory = Inventory()
         var needsAPFS = false
         func collect(_ dictionary: [String: Any]) {
-            if let device = dictionary["DeviceIdentifier"] as? String {
+            let uuid = (dictionary["VolumeUUID"] as? String)?.uppercased()
+            if let device = dictionary["DeviceIdentifier"] as? String, !device.isEmpty {
                 identifiers.append(device)
-                inventory.uuids[device] = (dictionary["VolumeUUID"] as? String)?.uppercased()
+                inventory.uuids[device] = uuid
+            } else if forLogin, let uuid = uuid {
+                inventory.unidentifiedUUIDs.insert(uuid)
             }
             if (dictionary["Content"] as? String)?.hasPrefix("Apple_APFS") == true || dictionary["APFSVolumes"] != nil { needsAPFS = true }
             for key in ["AllDisksAndPartitions", "Partitions", "APFSVolumes"] {
                 guard let value = dictionary[key] else { continue }
                 let children = value as? [[String: Any]]
-                if forLogin, children?.allSatisfy({ $0["DeviceIdentifier"] is String }) != true {
+                if forLogin, children?.allSatisfy({ ($0["DeviceIdentifier"] as? String)?.isEmpty == false }) != true {
                     inventory.issues.append(VolumeScanIssue(device: nil, failure: .malformed("卷列表不完整：" + key)))
                 }
                 children?.forEach(collect)
@@ -251,7 +263,7 @@ struct VolumeQuery {
                         throw VolumeQueryFailure.malformed("卷 UUID 与首次扫描不一致")
                     }
                     let unidentifiedPartition = device.dropFirst(4).contains("s") && raw["Whole"] as? Bool != true &&
-                        raw["Content"] == nil && raw["APFSContainerReference"] == nil && raw["VirtualOrPhysical"] == nil
+                        raw["Content"] == nil && raw["APFSContainerReference"] == nil
                     if uuid == nil, fileSystemName(raw) != nil || raw["VolumeUUID"] != nil || unidentifiedPartition {
                         inventory.details[device] = raw // retain mount occupancy even without an identity
                         throw VolumeQueryFailure.missingUUID
@@ -304,8 +316,13 @@ struct VolumeQuery {
                     inventory.physicalStores[reference] = stores
                     if !forLogin { stores.forEach(load) }
                     for volume in container["Volumes"] as? [[String: Any]] ?? [] {
-                        guard let identifier = volume["DeviceIdentifier"] as? String else {
-                            if forLogin { throw VolumeQueryFailure.malformed("APFS 卷缺少设备标识") }
+                        guard let identifier = volume["DeviceIdentifier"] as? String, !identifier.isEmpty else {
+                            if forLogin {
+                                if let uuid = volume["APFSVolumeUUID"] as? String {
+                                    inventory.unidentifiedUUIDs.insert(uuid.uppercased())
+                                }
+                                inventory.issues.append(VolumeScanIssue(device: reference, failure: .malformed("APFS 卷缺少设备标识")))
+                            }
                             continue
                         }
                         if !seen.contains(identifier) {
