@@ -267,9 +267,14 @@ struct VolumeQuery {
                     if let original = inventory.uuids[device], original != uuid {
                         throw VolumeQueryFailure.malformed("卷 UUID 与首次扫描不一致")
                     }
-                    let unidentifiedPartition = device.dropFirst(4).contains("s") && raw["Whole"] as? Bool != true &&
-                        raw["Content"] == nil && raw["APFSContainerReference"] == nil
-                    if uuid == nil, fileSystemName(raw) != nil || raw["VolumeUUID"] != nil || unidentifiedPartition {
+                    // A partition type such as Microsoft Basic Data does not rule out a volume.
+                    let content = raw["Content"] as? String
+                    let storage = content?.hasPrefix("Apple_APFS") == true || content == "Microsoft Reserved" ||
+                        (raw["APFSContainerReference"] as? String)?.isEmpty == false
+                    let partition = device.dropFirst(4).contains("s") && raw["Whole"] as? Bool != true
+                    let volumeEvidence = (raw["VolumeName"] as? String)?.isEmpty == false ||
+                        (raw["MountPoint"] as? String)?.isEmpty == false || fileSystemName(raw) != nil
+                    if uuid == nil, volumeEvidence || raw["VolumeUUID"] != nil || (partition && !storage) {
                         inventory.details[device] = raw // retain mount occupancy even without an identity
                         throw VolumeQueryFailure.missingUUID
                     }

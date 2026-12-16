@@ -252,7 +252,13 @@ struct LoginVolumeDiscoveryTests {
         expect(unknown.run().candidates.map(\.uuid) == [a], "late provenance may establish external origin")
         for fields in [
             ["DeviceIdentifier": "disk99s1"],
-            ["DeviceIdentifier": "disk99s1", "VirtualOrPhysical": "Physical", "Internal": false]
+            ["DeviceIdentifier": "disk99s1", "VirtualOrPhysical": "Physical", "Internal": false],
+            ["DeviceIdentifier": "disk99s1", "VirtualOrPhysical": "Physical", "Internal": false,
+             "Content": "Microsoft Basic Data", "VolumeName": "Backup", "MountPoint": "/Volumes/Backup"],
+            ["DeviceIdentifier": "disk99s1", "Content": ""],
+            ["DeviceIdentifier": "disk99s1", "Content": "Microsoft Basic Data"],
+            ["DeviceIdentifier": "disk99s1", "APFSContainerReference": "disk99", "VolumeName": "Backup"],
+            ["DeviceIdentifier": "disk99s1", "APFSContainerReference": "disk99", "MountPoint": "/Volumes/Backup"]
         ] as [[String: Any]] {
             let incomplete = try Login()
             incomplete.details["disk99s1"] = plist(fields)
@@ -262,6 +268,15 @@ struct LoginVolumeDiscoveryTests {
                    incomplete.time > 5 && incomplete.time <= 8,
                    "an unidentified partition must be rechecked and cannot establish absence or a UUID")
         }
+        let storage = try Login()
+        storage.list = plist(["AllDisks": ["disk2s1", "disk2s2", "disk3"]])
+        storage.details["disk2s2"] = plist(["DeviceIdentifier": "disk2s2", "Content": "Microsoft Reserved"])
+        storage.details["disk2s1"] = plist(["DeviceIdentifier": "disk2s1", "Content": "Apple_APFS",
+                                             "VirtualOrPhysical": "Physical", "Internal": false])
+        storage.details["disk3"] = plist(["DeviceIdentifier": "disk3", "Whole": true, "VirtualOrPhysical": "Virtual"])
+        let absent = storage.run()
+        expect(absent.skipped[a] == .offline && absent.issues.isEmpty && storage.time == 5,
+               "reserved partitions, APFS storage and containers do not make a disconnected volume uncertain")
         print("PASS: late external provenance and incomplete partition metadata")
 
         let fm = FileManager.default
