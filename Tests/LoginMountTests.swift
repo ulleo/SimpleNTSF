@@ -35,9 +35,14 @@ private final class Login: LoginItem {
     var time: TimeInterval = 0
     var details = [String: [String: Any]]()
     var commands = [[String]]()
+    var checks = [[String]]()
+    var executables = ["/sbin/mount"]
+    var onUnmount: ((String) -> CommandResult)?
+    var onPolicy: (() -> CommandResult)?
     var reports = [LoginMountReport]()
     var onMount: ((String, String) -> CommandResult)?
     var afterSleep: (() -> Void)?
+    var failInfo = false
     var onInfo: ((String, TimeInterval) -> Void)?
 
     init() {
@@ -60,10 +65,24 @@ private final class Login: LoginItem {
             guard args.count == 3, args.prefix(2) == ["info", "-plist"], let raw = details[args[2]] else {
                 fatalError("expected a query by device, got \(args)")
             }
+            if failInfo { return CommandResult(outcome: .timedOut) }
             onInfo?(args[2], timeout)
             return plist(raw)
         }
-        expect(executable == "/usr/bin/sudo" && timeout == 15, "use the bounded mount command")
+        expect(executable == "/usr/bin/sudo", "all policy and disk commands must use sudo")
+        if args.contains("unmount") {
+            expect(timeout == 10, "keep the ordinary unmount deadline")
+            commands.append(args)
+            let device = String(args.last!.dropFirst(5))
+            if let onUnmount = onUnmount { return onUnmount(device) }
+            details[device]?["MountPoint"] = nil
+            return CommandResult(outcome: .exited(0))
+        }
+        expect(timeout == 15, "use a bounded mount or policy command")
+        if args.contains("-ll") {
+            checks.append(args)
+            return onPolicy!()
+        }
         let target = args.last!
         expect(FileManager.default.fileExists(atPath: target), "prepare the directory before mounting")
         commands.append(args)
@@ -73,12 +92,36 @@ private final class Login: LoginItem {
         return CommandResult(outcome: .exited(0))
     }
 
+    var remountPath: String { root.path + "/External: Test " }
+
+    // Simulated sudoers display_cmnd() output for a specific command, sudo 1.9.17p2.
+    var policy: String {
+        """
+        Sudoers entry: /private/etc/sudoers.d/simplentfs
+            RunAsUsers: ALL
+            Options: !noexec, !authenticate
+            Commands:
+        \t/sbin/mount
+            Matched: /sbin/mount -t exfat /dev/disk20s1 \(remountPath)
+
+        """
+    }
+
+    static func forRemount() throws -> Login {
+        let login = Login()
+        try "\(a):\(login.remountPath)".write(to: login.config, atomically: true, encoding: .utf8)
+        login.add(a, "disk20s1", mountedAt: "/Volumes/Original")
+        let policy = login.policy
+        login.onPolicy = { CommandResult(outcome: .exited(0), stdout: Data(policy.utf8)) }
+        return login
+    }
+
     func launch() {
         let action = task.launch(arguments: ["--mount-at-login"], launchedByAgent: true) { run in
             reports.append(run.mountVolumes(execute: execute, now: { self.time }, sleep: {
                 self.time += $0
                 self.afterSleep?()
-            }, isExecutable: { $0 == "/sbin/mount" }))
+            }, isExecutable: { self.executables.contains($0) }))
         }
         expect(action == .exit, "the agent must exit without a window")
     }
@@ -322,5 +365,253 @@ struct LoginMountTests {
         expect(changed.commands.isEmpty && !FileManager.default.fileExists(atPath: changed.root.path + "/A"),
             "removing configuration while querying the queued device must prevent target creation and mounting")
         print("PASS: removing a configuration during preflight cannot leave a stale mount request")
+
+        try preserveMountUnlessAuthorized()
+        try requireExactCommandPolicy()
+        try recheckAfterPolicy()
+        try remountOnlySelectedVolume()
+        try stopAfterFailedUnmount()
+        try reportBothSteps()
+        try finishInFlightRemount()
+        try avoidStaleMountAfterUnmount()
+    }
+
+    private static func preserveMountUnlessAuthorized() throws {
+        let unavailable = try Login.forRemount()
+        unavailable.details["disk20s1"]?["FilesystemType"] = "ntfs"
+        unavailable.launch()
+        expect(unavailable.commands.isEmpty && unavailable.checks.isEmpty &&
+            unavailable.reports[0].issues.first?.message.contains("挂载程序不可用") == true,
+            "a missing NTFS driver preserves the original mount without consulting policy")
+
+        let uncertain = Login()
+        let uncertainPath = uncertain.root.path
+        try "\(a):\(uncertainPath)/A\n\(b):\(uncertainPath)/B".write(to: uncertain.config, atomically: true, encoding: .utf8)
+        uncertain.add(a, "disk20s1", mountedAt: "/Volumes/Preserved")
+        uncertain.add(b, "disk20s2")
+        uncertain.onPolicy = { CommandResult(outcome: .exited(1), stderr: Data("sudo: a password is required\n".utf8)) }
+        uncertain.launch()
+        expect(uncertain.checks == [["-n", "-k", "-ll", "--", "/sbin/mount", "-t", "exfat",
+                                    "/dev/disk20s1", uncertainPath + "/A"]] &&
+            uncertain.commands == [["-n", "/sbin/mount", "-t", "exfat", "/dev/disk20s2", uncertainPath + "/B"]] &&
+            !FileManager.default.fileExists(atPath: uncertainPath + "/A") &&
+            uncertain.reports[0].issues.count == 1 &&
+            ["无法确认", "免密", "/Volumes/Preserved"].allSatisfy(uncertain.reports[0].issues[0].message.contains),
+            "a password for listing says nothing about mount rights, keep A accessible and still mount B")
+        print("PASS: inconclusive non-interactive policy query preserves the original mount")
+
+        for (reply, expected) in [
+            (CommandResult(outcome: .exited(1), stderr: Data("Sorry, user test may not run sudo on mac.\n".utf8)), "拒绝"),
+            (CommandResult(outcome: .exited(1), stderr: Data("sudo: unable to read /etc/sudoers\n".utf8)), "无法确认"),
+            (CommandResult(outcome: .exited(1)), "无法确认"),
+            (CommandResult(outcome: .timedOut), "无法确认")
+        ] {
+            let login = try Login.forRemount()
+            login.onPolicy = { reply }
+            login.launch()
+            expect(login.checks.count == 1 && login.commands.isEmpty && login.reports[0].issues.count == 1 &&
+                [expected, "免密", "/Volumes/Original"].allSatisfy(login.reports[0].issues[0].message.contains),
+                "distinguish an explicit denial from an unreadable policy, ambiguous failure or timeout")
+        }
+        print("PASS: denied and unknown policy results preserve original mounts with distinct explanations")
+    }
+
+    private static func remountOnlySelectedVolume() throws {
+        let login = try Login.forRemount()
+        login.add(b, "disk20s2", mountedAt: "/Volumes/Other")
+        login.launch()
+        expect(login.checks.count == 1 && login.commands == [
+            ["-n", "/usr/sbin/diskutil", "unmount", "/dev/disk20s1"],
+            ["-n", "/sbin/mount", "-t", "exfat", "/dev/disk20s1", login.remountPath]
+        ], "a confirmed matching EXEC and NOPASSWD policy enables one ordinary unmount and the exact mount")
+        let report = login.reports[0]
+        expect(report.issues.isEmpty && report.operations.count == 1 &&
+            report.operations[0].operation.operation == .remount && report.operations[0].operation.success &&
+            report.operations[0].actual.currentMount == login.remountPath + "/.",
+            "remount success requires the selected volume at an equivalent target")
+        print("PASS: an explicit effective policy enables a verified volume-only remount")
+    }
+
+    private static func requireExactCommandPolicy() throws {
+        let unknown = "无法确认"
+        for (change, expected) in [
+            ("authenticate", "要求认证"), ("noexec", "禁止"),
+            ("duplicate", unknown), ("extra tag", unknown), ("old format", unknown), ("missing tag", unknown),
+            ("wrong device", unknown), ("trailing space", unknown), ("incomplete", unknown), ("diagnostic", unknown)
+        ] {
+            let login = try Login.forRemount()
+            var output = login.policy
+            switch change {
+            case "authenticate", "noexec": output = output.replacingOccurrences(of: "!" + change, with: change)
+            case "duplicate": output += login.policy
+            case "extra tag": output = output.replacingOccurrences(of: "Options: ", with: "Options: authenticate, ")
+            case "old format": output = "/sbin/mount -t exfat /dev/disk20s1 \(login.remountPath)\n"
+            case "missing tag": output = output.replacingOccurrences(of: "!noexec, ", with: "")
+            case "wrong device": output = output.replacingOccurrences(of: "disk20s1", with: "disk20s2")
+            case "trailing space": output = String(output.dropLast(2)) + "\n"
+            default: break
+            }
+            login.onPolicy = {
+                CommandResult(outcome: .exited(0), stdout: Data(output.utf8),
+                    stderr: change == "diagnostic" ? Data("policy warning".utf8) : Data(),
+                    outputComplete: change != "incomplete")
+            }
+            login.launch()
+            expect(login.checks.count == 1 && login.commands.isEmpty &&
+                login.reports[0].issues.first?.message.contains(expected) == true,
+                "even a successful policy query must not allow a remount with \(change)")
+        }
+        print("PASS: a successful list response must explicitly allow this exact command and its helpers")
+    }
+
+    private static func recheckAfterPolicy() throws {
+        for change in ["removed", "retargeted", "replaced", "offline", "moved", "busy directory", "driver gone", "already there"] {
+            let login = try Login.forRemount()
+            let output = Data(login.policy.utf8)
+            login.onPolicy = { [unowned login] in
+                switch change {
+                case "removed": try! FileManager.default.removeItem(at: login.config)
+                case "retargeted":
+                    try! "\(a):\(login.root.path)/New".write(to: login.config, atomically: true, encoding: .utf8)
+                case "replaced": login.details["disk20s1"]?["VolumeUUID"] = b
+                case "offline": login.details.removeValue(forKey: "disk20s1")
+                case "moved": login.details["disk20s1"]?["MountPoint"] = "/Volumes/Moved"
+                case "busy directory":
+                    try! FileManager.default.createDirectory(atPath: login.remountPath, withIntermediateDirectories: true)
+                    try! Data([1]).write(to: URL(fileURLWithPath: login.remountPath + "/keep"))
+                case "driver gone": login.executables = []
+                case "already there": login.details["disk20s1"]?["MountPoint"] = login.remountPath + "/."
+                default: fatalError()
+                }
+                return CommandResult(outcome: .exited(0), stdout: output)
+            }
+            login.launch()
+            expect(login.checks.count == 1 && login.commands.isEmpty, "policy may have become stale: \(change)")
+            if ["removed", "already there", "offline"].contains(change) {
+                expect(login.reports[0].issues.isEmpty, "skip removed configurations and volumes now at target or disconnected")
+            } else {
+                expect(login.reports[0].issues.first?.uuid == a, "report changed preconditions for \(change)")
+            }
+        }
+        print("PASS: a policy query cannot authorize stale metadata, destinations or unavailable drivers")
+    }
+
+    private static func stopAfterFailedUnmount() throws {
+        for timeout in [false, true] {
+            let login = try Login.forRemount()
+            try "\(a):\(login.remountPath)\n\(b):\(login.root.path)/B".write(to: login.config, atomically: true, encoding: .utf8)
+            login.add(b, "disk20s2")
+            login.onUnmount = { [unowned login] device in
+                if timeout {
+                    login.details[device]?["MountPoint"] = nil
+                    return CommandResult(outcome: .timedOut)
+                }
+                return CommandResult(outcome: .exited(1), stderr: Data("Resource busy".utf8))
+            }
+            login.launch()
+            let report = login.reports[0]
+            expect(login.commands == [
+                ["-n", "/usr/sbin/diskutil", "unmount", "/dev/disk20s1"],
+                ["-n", "/sbin/mount", "-t", "exfat", "/dev/disk20s2", login.root.path + "/B"]
+            ] && report.operations.map(\.operation.success) == [false, true] &&
+                report.operations[0].actual.isMounted == !timeout && report.operations[0].mountOutcome == nil &&
+                report.operations[0].operation.commandOutcome == (timeout ? .timedOut : .exited(1)),
+                "a failed unmount stops only A, checks its actual state and proceeds to B")
+            let expected = ["卸载失败", timeout ? "超时" : "Resource busy", timeout ? "未挂载" : "/Volumes/Original"]
+            expect(report.issues.count == 1 && expected.allSatisfy(report.issues[0].message.contains),
+                "distinguish a busy volume from an unmount that took effect despite timing out")
+        }
+        print("PASS: an unmount failure stops that volume and still verifies its actual mount state")
+    }
+
+    private static func reportBothSteps() throws {
+        for state in ["未挂载", "卷状态未确认", "/Volumes/Wrong", "挂载超时"] {
+            let login = try Login.forRemount()
+            login.onMount = { [unowned login] device, target in
+                switch state {
+                case "未挂载": return CommandResult(outcome: .exited(5), stderr: Data("driver failed".utf8))
+                case "卷状态未确认": login.failInfo = true
+                case "/Volumes/Wrong": login.details[device]?["MountPoint"] = state
+                default:
+                    login.details[device]?["MountPoint"] = target
+                    return CommandResult(outcome: .timedOut)
+                }
+                return CommandResult(outcome: .exited(0))
+            }
+            login.launch()
+            let report = login.reports[0]
+            let status = state == "挂载超时" ? login.remountPath : state
+            let outcome: CommandOutcome = state == "挂载超时" ? .timedOut : (state == "未挂载" ? .exited(5) : .exited(0))
+            expect(login.commands.count == 2 && report.operations.count == 1 && !report.operations[0].operation.success &&
+                report.operations[0].unmountOutcome == .exited(0) && report.operations[0].mountOutcome == outcome &&
+                report.issues.count == 1 && ["卸载成功", "挂载", status].allSatisfy(report.issues[0].message.contains),
+                "keep both steps and the verified status after a partial remount: \(state)")
+            let message = report.issues[0].message
+            if state == "未挂载" { expect(message.contains("挂载失败") && message.contains("driver failed"), "retain driver error") }
+            if state == "挂载超时" { expect(message.contains("超时"), "retain timeout even at the requested mount point") }
+        }
+        print("PASS: both remount steps survive second-step failure, timeout, wrong path and missing state")
+    }
+
+    private static func finishInFlightRemount() throws {
+        let login = try Login.forRemount()
+        try "\(a):\(login.remountPath)\n\(b):\(login.root.path)/B".write(to: login.config, atomically: true, encoding: .utf8)
+        login.add(b, "disk20s2")
+        login.details["disk20s1"]?["FilesystemType"] = "ntfs"
+        let driver = "/opt/homebrew/sbin/mount_ntfs"
+        login.executables = [driver, "/sbin/mount"]
+        let output = login.policy.replacingOccurrences(of: "/sbin/mount", with: driver)
+            .replacingOccurrences(of: " -t exfat", with: "")
+        login.onPolicy = { CommandResult(outcome: .exited(0), stdout: Data(output.utf8)) }
+        let disabled = DispatchSemaphore(value: 0)
+        login.onUnmount = { [unowned login] device in
+            login.details[device]?["MountPoint"] = nil
+            DispatchQueue.global().async {
+                _ = login.task.setEnabled(false)
+                disabled.signal()
+            }
+            waitUntil { !login.task.setting().isOn }
+            return CommandResult(outcome: .exited(0))
+        }
+        login.onMount = { _, _ in CommandResult(outcome: .exited(0)) }
+        login.afterSleep = { [unowned login] in
+            if login.time >= 5.5 { login.details["disk20s1"]?["MountPoint"] = login.remountPath }
+        }
+        login.launch()
+        expect(disabled.wait(timeout: .now() + 5) == .success && login.checks == [
+            ["-n", "-k", "-ll", "--", driver, "/dev/disk20s1", login.remountPath]
+        ] && login.commands == [
+            ["-n", "/usr/sbin/diskutil", "unmount", "/dev/disk20s1"],
+            ["-n", driver, "/dev/disk20s1", login.remountPath]
+        ], "turning off after the unmount must not interrupt A or allow B to start")
+        let first = login.reports[0].operations.first
+        expect(login.reports[0].issues.isEmpty && first?.unmountOutcome == .exited(0) &&
+            first?.mountOutcome == .exited(0) && first?.operation.success == true && login.time >= 5.5 &&
+            first?.operation.message.contains("重新挂载成功") == true, "complete the delayed NTFS remount before disabling")
+        print("PASS: disabling after unmount still verifies the delayed NTFS mount and stops before B")
+    }
+
+    private static func avoidStaleMountAfterUnmount() throws {
+        for change in ["replacement", "occupied", "removed"] {
+            let login = try Login.forRemount()
+            login.onUnmount = { [unowned login] device in
+                login.details[device]?["MountPoint"] = nil
+                switch change {
+                case "replacement": login.details[device]?["VolumeUUID"] = b
+                case "occupied": try! Data([1]).write(to: URL(fileURLWithPath: login.remountPath + "/keep"))
+                default: try! FileManager.default.removeItem(at: login.config)
+                }
+                return CommandResult(outcome: .exited(0))
+            }
+            login.launch()
+            let report = login.reports[0]
+            let status = change == "replacement" ? "卷状态未确认" : "未挂载"
+            expect(login.commands.count == 1 && report.operations.count == 1 &&
+                report.operations[0].unmountOutcome == .exited(0) && report.operations[0].mountOutcome == nil &&
+                !report.operations[0].operation.success && report.issues.count == 1 &&
+                ["卸载成功", "未执行挂载", status].allSatisfy(report.issues[0].message.contains),
+                "do not issue a stale mount if the device, directory or configuration changes during unmount: \(change)")
+        }
+        print("PASS: a successful unmount cannot authorize a replacement device or stale destination")
     }
 }

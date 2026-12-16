@@ -55,7 +55,7 @@ struct LoginVolumeDiscovery {
         return query.identifyLoginVolumes(timing: timing, configuration: readConfiguration)
     }
 
-    private func readConfiguration() -> LoginInventory {
+    func readConfiguration() -> LoginInventory {
         var result = LoginInventory()
         let content: String
         do { content = try String(contentsOf: configURL, encoding: .utf8) }
