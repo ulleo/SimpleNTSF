@@ -271,6 +271,33 @@ struct LoginMountTests {
             "the queued volume's latest identity, conflicts and unsafe paths must be reported")
         print("PASS: each queued device must still match and use a freshly checked configuration")
 
+        let partial = Login()
+        let partialPath = partial.root.path
+        let entries = [a, b, c, d, e].map { "\($0):\(partialPath)/\($0)" } + ["\(e.lowercased()):\(partialPath)/Duplicate"]
+        try entries.joined(separator: "\n").write(to: partial.config, atomically: true, encoding: .utf8)
+        partial.add(a, "disk20s1")
+        partial.details["disk20s1"]?["Internal"] = true
+        partial.add(b, "disk21s1")
+        partial.details["disk21s1"]?["Internal"] = nil
+        partial.add(c, "disk22s1")
+        partial.details["disk22s1"]?["FilesystemType"] = nil
+        partial.add(d, "disk23s1")
+        partial.add(d, "disk24s1")
+        partial.add(e, "disk25s1")
+        partial.details["disk25s1"]?["FilesystemType"] = nil
+        partial.afterSleep = { [unowned partial] in
+            if partial.time > 5 { partial.details["disk25s1"]?["FilesystemType"] = "exfat" }
+        }
+        partial.launch()
+        let problemsByVolume = partial.reports[0].issues
+        expect(partial.commands == [["-n", "/sbin/mount", "-t", "exfat", "/dev/disk25s1", partialPath + "/" + e]] &&
+            problemsByVolume.count == 3 &&
+            problemsByVolume.contains { $0.uuid == b && $0.message.contains("外置") } &&
+            problemsByVolume.contains { $0.uuid == c && $0.message.contains("文件系统") } &&
+            problemsByVolume.contains { $0.uuid == d && $0.message.contains("UUID 冲突") },
+            "skip internal A silently, report unknown origin, missing filesystem and duplicate UUID, mount only ready E")
+        print("PASS: ambiguous volumes stay untouched while a slow external volume uses its first valid target")
+
         let later = Login()
         let laterPath = later.root.path
         try [a, b, c, d].map { "\($0):\(laterPath)/\($0)" }.joined(separator: "\n")
@@ -370,6 +397,7 @@ struct LoginMountTests {
         try requireExactCommandPolicy()
         try recheckAfterPolicy()
         try remountOnlySelectedVolume()
+        try loginWithThreeConfiguredVolumes()
         try stopAfterFailedUnmount()
         try reportBothSteps()
         try finishInFlightRemount()
@@ -430,6 +458,65 @@ struct LoginMountTests {
             report.operations[0].actual.currentMount == login.remountPath + "/.",
             "remount success requires the selected volume at an equivalent target")
         print("PASS: an explicit effective policy enables a verified volume-only remount")
+    }
+
+    private static func loginWithThreeConfiguredVolumes() throws {
+        let login = Login()
+        let home = login.root.path
+        try "\(a):\(home)/A\n\(b):\(login.remountPath)\n\(c):\(home)/C".write(
+            to: login.config, atomically: true, encoding: .utf8)
+        login.add(a, "disk19s1", mountedAt: home + "/A/.")
+        login.details["disk19s1"]?["FilesystemType"] = "ntfs"
+        login.details["disk19s1"]?["Writable"] = false
+        try FileManager.default.createDirectory(atPath: home + "/A", withIntermediateDirectories: true)
+        let file = login.root.appendingPathComponent("A/keep")
+        try Data([1]).write(to: file)
+        login.add(b, "disk20s1", mountedAt: "/Volumes/Original")
+        let policy = Data(login.policy.utf8)
+        login.onPolicy = { CommandResult(outcome: .exited(0), stdout: policy) }
+        login.launch()
+        let report = login.reports[0]
+        let contents = try Data(contentsOf: file)
+        expect(contents == Data([1]) && report.issues.isEmpty && report.operations.map(\.actual.uuid) == [b] &&
+            report.operations[0].operation.success && report.operations[0].actual.currentMount == login.remountPath + "/." &&
+            login.commands == [
+                ["-n", "/usr/sbin/diskutil", "unmount", "/dev/disk20s1"],
+                ["-n", "/sbin/mount", "-t", "exfat", "/dev/disk20s1", login.remountPath]
+            ], "keep read-only A and its files intact, remount only B and ignore offline C")
+
+        login.add(c, "disk21s1")
+        login.launch()
+        let window = DiskManager(configURL: login.config, executeCommand: { executable, args, timeout in
+            // Manual refresh requests details by UUID and usage for each mounted volume.
+            if executable == Constants.diskUtilPath, args.prefix(2) == ["info", "-plist"],
+               let raw = login.details.values.first(where: { $0["VolumeUUID"] as? String == args.last }) {
+                return plist(raw)
+            }
+            if executable == "/bin/df",
+               let device = login.details.first(where: { $0.value["MountPoint"] as? String == args.last })?.key {
+                let usage = "Filesystem Size Used Avail Capacity\n/dev/\(device) 2Gi 1Gi 1Gi 50%\n"
+                return CommandResult(outcome: .exited(0), stdout: Data(usage.utf8))
+            }
+            return login.execute(executable, args, timeout)
+        })
+        var loaded = false
+        window.loadConfig { loaded = true }
+        waitUntil { loaded }
+        expect(login.commands.count == 2 && window.disks.first { $0.uuid == c }?.canMount == true,
+            "neither another launch nor refreshing the window may mount a late attachment")
+        var manual: VolumeOperationResult?
+        window.performOperation(uuid: c, operation: .mount) { manual = $0 }
+        waitUntil { manual != nil }
+        expect(manual?.success == true && login.commands.count == 3 &&
+            login.commands.last == ["-n", "/sbin/mount", "-t", "exfat", "/dev/disk21s1", home + "/C"],
+            "the manual window must still be able to mount C")
+
+        expect(!login.task.setEnabled(false).isOn, "disable automatic mounting")
+        login.session = "disabled"
+        login.add(b, "disk20s1", mountedAt: "/Volumes/Original")
+        login.launch()
+        expect(login.reports.count == 1 && login.commands.count == 3, "B must stay put on the next login")
+        print("PASS: only B remounts at login, late C mounts manually and disabling prevents a second run")
     }
 
     private static func requireExactCommandPolicy() throws {
