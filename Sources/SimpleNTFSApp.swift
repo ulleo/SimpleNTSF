@@ -27,7 +27,6 @@ struct SimpleNTFSApp: App {
         WindowGroup {
             ContentView()
                 .environmentObject(appDelegate.login)
-                .frame(minWidth: 900, minHeight: 500)
         }
         .commands {
             CommandGroup(replacing: .appTermination) {
