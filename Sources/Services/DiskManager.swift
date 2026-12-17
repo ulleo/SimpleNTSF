@@ -488,13 +488,16 @@ class DiskManager: ObservableObject {
 
     // Other processes can edit the configuration while a window is open or a batch is queued.
     // Match the refresh path's first valid record. Never fall through to a stale duplicate.
-    private func currentConfiguration(for disk: DiskInfo) throws -> String {
+    private func currentConfiguration(for disk: DiskInfo, avoidingMount: String? = nil) throws -> String {
         let changed = MountPoint.Invalid(message: "挂载配置已变化或无法读取，请刷新后重试")
         guard let content = try? String(contentsOfFile: configPath, encoding: .utf8) else { throw changed }
         for line in content.components(separatedBy: "\n") {
             guard let entry = Self.configurationEntry(line), entry.uuid == disk.uuid,
                   let path = try? MountPoint.normalize(entry.mountPoint) else { continue }
             guard path.utf8.elementsEqual(disk.mountPoint.utf8) else { throw changed }
+            if let mount = avoidingMount {
+                try MountPoint.checkConfigurationFile(configPath, avoidingMount: mount)
+            }
             return entry.mountPoint
         }
         throw changed
@@ -503,7 +506,7 @@ class DiskManager: ObservableObject {
     private func executeStep(_ operation: VolumeOperation, disk: DiskInfo, remounting: Bool = false) -> OperationExecution {
         do {
             if let executeOperation = executeOperation {
-                _ = try currentConfiguration(for: disk)
+                _ = try currentConfiguration(for: disk, avoidingMount: remounting ? disk.currentMount : nil)
                 let result = executeOperation(operation, disk)
                 return OperationExecution(success: result.success, message: result.message)
             }
@@ -512,7 +515,7 @@ class DiskManager: ObservableObject {
                   fileSystem == disk.fileSystemType.flatMap(VolumeFileSystem.init(name:)) else {
                 return OperationExecution(success: false, message: "设备或文件系统已变化，请刷新后重试")
             }
-            let configured = try currentConfiguration(for: disk)
+            let configured = try currentConfiguration(for: disk, avoidingMount: remounting ? detail.currentMount : nil)
             if operation == .unmount {
                 guard let current = detail.currentMount, LoginMountPoint.equivalent(current, disk.currentMount) else {
                     return OperationExecution(success: false, message: "实际挂载点已变化，请刷新后重试", skipped: true)

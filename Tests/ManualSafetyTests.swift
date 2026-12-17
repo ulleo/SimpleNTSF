@@ -85,6 +85,31 @@ struct ManualSafetyTests {
         }
         print("PASS: removed, edited and unreadable configurations block stale manual commands")
 
+        let fm = FileManager.default
+        for destination in ["Source/saved.conf", "Source/../saved.conf", "Source-stable.conf"] {
+            let f = try Fixture()
+            let source = f.root.appendingPathComponent("Source")
+            try fm.createDirectory(at: source, withIntermediateDirectories: false)
+            f.current = source.path
+            try fm.moveItem(atPath: f.config.path, toPath: f.root.path + "/" + destination)
+            try fm.createSymbolicLink(atPath: f.config.path, withDestinationPath: destination)
+            let result = f.perform(.remount, in: f.window())
+            if destination == "Source-stable.conf" {
+                precondition(result.success, "independent configuration links must allow a remount")
+            } else {
+                guard !result.success, f.requests.isEmpty, result.message.contains("挂载配置文件"),
+                      result.message.contains("依赖") else {
+                    print("FAIL: manual remount depends on the source for its configuration", destination, f.requests)
+                    exit(1)
+                }
+            }
+        }
+        let hardLinked = try Fixture()
+        try fm.linkItem(at: hardLinked.config, to: hardLinked.root.appendingPathComponent("saved.conf"))
+        precondition(hardLinked.perform(.remount, in: hardLinked.window()).success,
+                     "a second independent name for the configuration must allow a remount")
+        print("PASS: manual remount checks the configuration file path before unmounting")
+
         for change in ["device", "format", "config", "mounted again"] {
             let f = try Fixture()
             let manager = f.window()
