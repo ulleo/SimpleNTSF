@@ -162,7 +162,9 @@ struct LoginTaskTests {
             .appendingPathComponent("Resources/com.local.simplentfs.login.plist")
         let plist = directory.appendingPathComponent("LaunchAgents/com.local.simplentfs.login.plist")
         let executable = directory.appendingPathComponent("Simple NTFS.app/Contents/MacOS/SimpleNTFS")
-        let legacy = LegacyLoginItem(plist: plist, template: template, executable: executable) { path, arguments, _ in
+        try FileManager.default.createDirectory(at: executable.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try FileManager.default.copyItem(at: Bundle.main.executableURL!, to: executable)
+        let legacy = LoginTask.loginItem(plist: plist, template: template, executable: executable) { path, arguments, _ in
             precondition(path == "/bin/launchctl")
             let domain = "gui/\(getuid())"
             let service = domain + "/com.local.simplentfs.login"
@@ -174,8 +176,23 @@ struct LoginTaskTests {
             }
             return CommandResult(outcome: .exited(0))
         }
+        // Never attempt a real registration, even if selection regresses.
+        guard legacy is LegacyLoginItem else {
+            print("FAIL: locally signed builds must use the user LaunchAgent")
+            exit(1)
+        }
+        let signedTool = URL(fileURLWithPath: "/usr/bin/true")
+        func signedItem() -> LoginItem {
+            LoginTask.loginItem(plist: plist, template: template, executable: signedTool) { _, _, _ in
+                fatalError("selection must not change the system")
+            }
+        }
+        if #available(macOS 13.0, *) {
+            precondition(!(signedItem() is LegacyLoginItem), "a signed installation uses the bundled agent")
+        }
         let olderMac = LoginTask(directory: directory, item: legacy, session: { session })
         precondition(olderMac.setEnabled(true).isOn && loaded)
+        precondition(signedItem() is LegacyLoginItem, "keep managing an existing user agent after upgrading")
         let properties = try PropertyListSerialization.propertyList(from: Data(contentsOf: plist), format: nil) as! [String: Any]
         precondition(properties["Program"] as? String == executable.path && properties["BundleProgram"] == nil)
         precondition(properties["RunAtLoad"] as? Bool == true && properties["KeepAlive"] == nil)
@@ -186,6 +203,6 @@ struct LoginTaskTests {
                                      launchedByAgent: environment["SIMPLENTFS_LOGIN_AGENT"] == "1") { _ in runs += 1 }
         precondition(action == .exit && runs == 4)
         precondition(!olderMac.setEnabled(false).isOn && !loaded && !FileManager.default.fileExists(atPath: plist.path))
-        print("PASS: the macOS 12 user agent uses the same one-shot task and unregisters cleanly")
+        print("PASS: locally signed builds use a one-shot user agent and unregister cleanly")
     }
 }
