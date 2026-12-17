@@ -8,11 +8,11 @@
 
 **如果你依赖 SimpleNTFS 挂载 NTFS 卷，升级前请先确认有其他挂载方式。** umt 不再调用第三方 NTFS 驱动。仅替换应用会保留旧版免密规则，请按下方升级步骤更新或[撤销授权](#授权与撤销)。
 
-[下载 umt 0.1.0 预览版（Apple Silicon）](https://github.com/ulleo/umt/releases/download/umt-v0.1.0/umt.zip) · [SHA-256 校验文件](https://github.com/ulleo/umt/releases/download/umt-v0.1.0/SHA256SUMS.txt) · [发行说明](https://github.com/ulleo/umt/releases/tag/umt-v0.1.0)
+[下载 umt 0.1.0 预览版（DMG，Apple Silicon）](https://github.com/ulleo/umt/releases/download/umt-v0.1.0/umt.dmg) · [SHA-256 校验文件](https://github.com/ulleo/umt/releases/download/umt-v0.1.0/SHA256SUMS.txt) · [发行说明](https://github.com/ulleo/umt/releases/tag/umt-v0.1.0)
 
-1. 将 `umt.zip` 和 `SHA256SUMS.txt` 保存到同一目录，在该目录运行 `shasum -a 256 -c SHA256SUMS.txt`，确认输出为 `umt.zip: OK`。升级用户请先按下方步骤备份配置。
-2. 解压后将 `umt.app` 放入访达的“应用程序”文件夹（`/Applications/umt.app`）。也可以从[源码构建](#构建)。
-3. 首次使用时手动打开一次，核对配置和系统权限。
+1. 将 `umt.dmg` 和 `SHA256SUMS.txt` 保存到同一目录，在该目录运行 `shasum -a 256 -c SHA256SUMS.txt`，确认输出为 `umt.dmg: OK`。升级用户请先按下方步骤备份配置。
+2. 打开 `umt.dmg`，将 `umt.app` 拖到窗口内的“应用程序”快捷方式，复制完成后推出磁盘映像。也可以从[源码构建](#构建)。
+3. 从“应用程序”打开 `/Applications/umt.app`，核对配置和系统权限。可在“设置与权限”底部确认版本为 `v0.1.0`。
 
 预览版使用临时签名，未经 Developer ID 签名和 Apple 公证。macOS 可能阻止首次打开，更新后也可能再次询问可移除宗卷访问权限。校验值可用于确认下载内容是否一致，不能验证发布者身份。
 
