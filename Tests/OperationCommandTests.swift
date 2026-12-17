@@ -82,7 +82,7 @@ struct OperationCommandTests {
     static func main() throws {
         let fm = FileManager.default
         let directory = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-        let target = fm.homeDirectoryForCurrentUser.appendingPathComponent(".simplentfs-operation-test-" + UUID().uuidString)
+        let target = fm.homeDirectoryForCurrentUser.appendingPathComponent(".umt-operation-test-" + UUID().uuidString)
         try fm.createDirectory(at: directory, withIntermediateDirectories: true)
         try fm.createDirectory(at: target, withIntermediateDirectories: true)
         defer { try? fm.removeItem(at: directory); try? fm.removeItem(at: target) }

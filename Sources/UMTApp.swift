@@ -1,18 +1,35 @@
 import SwiftUI
 
 @main
-enum SimpleNTFSMain {
+enum UMTMain {
     @MainActor
     static func main() async {
         let arguments = Array(CommandLine.arguments.dropFirst())
+        let opensWindow = LoginTask.opensWindow(arguments: arguments)
+        let environment = ProcessInfo.processInfo.environment
+        let loginAgent = environment["UMT_LOGIN_AGENT"] ?? environment["SIMPLENTFS_LOGIN_AGENT"]
+        let launchedByAgent = getppid() == 1 && loginAgent == "1"
+        guard opensWindow || launchedByAgent else { return }
+        do {
+            try ConfigurationUpgrade.prepare(in: FileManager.default.homeDirectoryForCurrentUser)
+        } catch {
+            NSLog("无法准备 umt 配置：%@", error.localizedDescription)
+            if opensWindow {
+                let alert = NSAlert()
+                alert.messageText = "无法准备 umt 配置"
+                alert.informativeText = "请先退出旧版，等待登录任务完成，并检查 ~/.SimpleNTFS 和 ~/.umt。\n" + error.localizedDescription
+                alert.runModal()
+            }
+            return
+        }
         // Enter AppKit on the original main thread before the first suspension.
-        if LoginTask.opensWindow(arguments: arguments) {
-            SimpleNTFSApp.main()
+        if opensWindow {
+            UMTApp.main()
             return
         }
         _ = await LoginTask.system.launch(
             arguments: arguments,
-            launchedByAgent: getppid() == 1 && ProcessInfo.processInfo.environment["SIMPLENTFS_LOGIN_AGENT"] == "1",
+            launchedByAgent: launchedByAgent,
             notifications: SystemLoginNotifications()
         ) { run in
             run.mountVolumes()
@@ -20,9 +37,9 @@ enum SimpleNTFSMain {
     }
 }
 
-struct SimpleNTFSApp: App {
+struct UMTApp: App {
     @NSApplicationDelegateAdaptor(AppDelegate.self) var appDelegate
-    
+
     var body: some Scene {
         WindowGroup {
             ContentView()
@@ -32,7 +49,7 @@ struct SimpleNTFSApp: App {
         }
         .commands {
             CommandGroup(replacing: .appTermination) {
-                Button("退出 SimpleNTFS") {
+                Button("退出 umt") {
                     NSApp.terminate(nil)
                 }
                 .keyboardShortcut("q", modifiers: .command)

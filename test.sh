@@ -15,10 +15,10 @@ for requested in "$@"; do
         exit 2
     fi
 done
-TEST_BUILD_DIR="$(mktemp -d "${TMPDIR:-/tmp}/simplentfs-tests.XXXXXX")"
+TEST_BUILD_DIR="$(mktemp -d "${TMPDIR:-/tmp}/umt-tests.XXXXXX")"
 trap 'rm -rf "$TEST_BUILD_DIR"' EXIT
 SOURCES=()
-while IFS= read -r source; do SOURCES+=("$source"); done < <(find "$ROOT/Sources/Models" "$ROOT/Sources/Services" "$ROOT/Sources/Utilities" -name '*.swift' ! -name 'SimpleNTFSApp.swift' | sort)
+while IFS= read -r source; do SOURCES+=("$source"); done < <(find "$ROOT/Sources/Models" "$ROOT/Sources/Services" "$ROOT/Sources/Utilities" -name '*.swift' ! -name 'UMTApp.swift' | sort)
 SDK="${SDKROOT:-$(xcrun --show-sdk-path)}"
 for test in "${TEST_FILES[@]}"; do
     name="$(basename "$test" .swift)"

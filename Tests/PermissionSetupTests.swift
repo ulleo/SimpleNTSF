@@ -33,17 +33,19 @@ struct PermissionSetupTests {
         gate.signal()
         wait { result != nil }
         precondition(result == .configured && !setup.isConfiguring && setup.status == .configured)
+        precondition(authorizationScript.contains("更改 umt 受限挂载授权"))
 
         let revoking = PermissionSetup(helperSHA256: expectedSHA256, username: "alice", execute: { _, arguments, _ in
             revoke = arguments[2]
-            return CommandResult(outcome: .exited(0), stdout: Data("SIMPLENTFS_REVOKED\n".utf8))
+            return CommandResult(outcome: .exited(0), stdout: Data("UMT_REVOKED\n".utf8))
         }, readStatus: { .legacy })
         revoking.revoke { result = $0 }
         wait { !revoking.isConfiguring }
         precondition(result == .revoked && revoking.status == .missing)
+        precondition(result?.message == "已撤销 umt 专用授权。")
 
         let cases: [(CommandResult, String)] = [
-            (CommandResult(outcome: .exited(0), stdout: Data("SIMPLENTFS_AUTH_CANCELLED\n".utf8)), "取消"),
+            (CommandResult(outcome: .exited(0), stdout: Data("UMT_AUTH_CANCELLED\n".utf8)), "取消"),
             (CommandResult(outcome: .timedOut, processExited: false, outputComplete: false), "未确认"),
             (CommandResult(outcome: .exited(0), stdout: Data(generated.utf8), outputComplete: false), "未确认"),
             (CommandResult(outcome: .launchFailed("missing executable")), "启动失败"),
@@ -131,7 +133,7 @@ struct PermissionSetupTests {
             precondition(result.success == succeeds, "隔离脚本返回错误状态：" + result.message)
             if succeeds {
                 let output = String(decoding: result.stdout, as: UTF8.self)
-                precondition(output == (script == revoke ? "SIMPLENTFS_REVOKED\n" : generated))
+                precondition(output == (script == revoke ? "UMT_REVOKED\n" : generated))
             }
         }
 
@@ -146,6 +148,11 @@ struct PermissionSetupTests {
         let expectedHelper = try Data(contentsOf: helper)
         let expectedPolicy = try JSONDecoder().decode(MountPolicy.self, from: files[2])
         precondition(files[0] == Data(generated.utf8) && files[1] == expectedHelper && expectedPolicy == policy)
+        let lock = root.appendingPathComponent("private/etc/sudoers.d/.simplentfs.lock")
+        try manager.createDirectory(at: lock, withIntermediateDirectories: false)
+        run(install, succeeds: false)
+        run(revoke, succeeds: false)
+        try manager.removeItem(at: lock)
         run(install)
         run(install.replacingOccurrences(of: "\nverify_install \"$dir\" \"$rule\"", with: "\nexit 1"), succeeds: false)
         let restored = try [rule, installed, approved].map { try Data(contentsOf: $0) }

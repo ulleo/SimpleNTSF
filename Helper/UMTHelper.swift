@@ -3,7 +3,7 @@ import Foundation
 
 /// One request per invocation. The sudo rule grants access to this executable only.
 @main
-enum SimpleNTFSHelper {
+enum UMTHelper {
     private static let environment = ["PATH": "/usr/bin:/bin:/usr/sbin:/sbin", "HOME": "/var/root", "LC_ALL": "C"]
 
     static func main() {

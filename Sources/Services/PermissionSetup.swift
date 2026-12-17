@@ -16,7 +16,7 @@ final class PermissionSetup: ObservableObject {
         var message: String {
             switch self {
             case .configured: return "已核实受限挂载助手和授权配置，实际授权以命令执行结果为准。"
-            case .revoked: return "已撤销 SimpleNTFS 专用授权。"
+            case .revoked: return "已撤销 umt 专用授权。"
             case .unconfirmed(let message): return "权限更改结果未确认：" + message + "。请重新检查配置。"
             case .cancelled: return "已取消权限更改"
             case .failed(let message): return "权限更改失败：" + message
@@ -35,7 +35,7 @@ final class PermissionSetup: ObservableObject {
     static let administratorTimeout: TimeInterval = 300
 
     init(helperSHA256: String, username: String = NSUserName(),
-         helper: URL = Bundle.main.bundleURL.appendingPathComponent("Contents/Helpers/SimpleNTFSHelper"),
+         helper: URL = Bundle.main.bundleURL.appendingPathComponent("Contents/Helpers/umtHelper"),
          execute: @escaping CommandExecuting = { CommandRunner().run(executable: $0, arguments: $1, timeout: $2) },
          readStatus: (() -> PermissionConfiguration.Status)? = nil) {
         self.helperSHA256 = helperSHA256
@@ -102,11 +102,11 @@ final class PermissionSetup: ObservableObject {
         return (status, status == .configured ? .configured : .failed(status.message))
     }
 
-    private static let cancellationMarker = "SIMPLENTFS_AUTH_CANCELLED"
+    private static let cancellationMarker = "UMT_AUTH_CANCELLED"
     private static let authorizationScript = """
     on run argv
         try
-            return do shell script (item 1 of argv) with prompt "更改 SimpleNTFS 受限挂载授权" with administrator privileges without altering line endings
+            return do shell script (item 1 of argv) with prompt "更改 umt 受限挂载授权" with administrator privileges without altering line endings
         on error errorMessage number errorNumber
             if errorNumber is -128 then return "\(cancellationMarker)"
             error errorMessage number errorNumber
@@ -118,7 +118,7 @@ final class PermissionSetup: ObservableObject {
 /// The privileged shell receives the exact expected policy and both digests before prompting.
 /// It never runs the bundled helper. Only a fully staged, verified copy can become authorized.
 private enum PermissionScript {
-    static let revoked = "SIMPLENTFS_REVOKED"
+    static let revoked = "UMT_REVOKED"
 
     static func make(username: String, helper: URL, expectedSHA256: String, policy: MountPolicy?) throws -> String {
         let entry = try PermissionConfiguration.generatedContent(username: username)
@@ -152,6 +152,7 @@ private enum PermissionScript {
         dir=\(quote(MountPolicy.directory))
         rules=${rule%/*}
         tools=${dir%/*}
+        # Share the lock with earlier releases that manage the same rule.
         lock="$rules/.simplentfs.lock"
         fail() { echo "$1" >&2; exit 1; }
         trusted() {
@@ -237,7 +238,7 @@ private enum PermissionScript {
         elif [ -L "$dir" ] || [ -e "$dir" ]; then
             fail '存在无法核实归属的助手目录'
         fi
-        if [ -d "$tools" ]; then work=$(/usr/bin/mktemp -d "$tools/.simplentfs.XXXXXX"); fi
+        if [ -d "$tools" ]; then work=$(/usr/bin/mktemp -d "$tools/.umt.XXXXXX"); fi
         \(prepare)
         if [ -f "$rule" ]; then /bin/mv "$rule" "$lock/old"; fi
         if [ -d "$dir" ]; then /bin/mv "$dir" "$work/old"; fi

@@ -23,7 +23,7 @@ private final class Notifications: LoginNotifications {
 
 private final class Login: LoginItem {
     let root = FileManager.default.homeDirectoryForCurrentUser
-        .appendingPathComponent(".simplentfs-notify-" + UUID().uuidString)
+        .appendingPathComponent(".umt-notify-" + UUID().uuidString)
     var session = "initial"
     var status = LoginItemStatus.notRegistered
     var rejectRegistration = false

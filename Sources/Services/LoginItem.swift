@@ -2,6 +2,7 @@ import Foundation
 import Security
 import ServiceManagement
 
+// Keep the original launchd identity so an upgrade manages the same login item.
 private let agentLabel = "com.local.simplentfs.login"
 
 extension LoginTask {
@@ -86,14 +87,42 @@ struct LegacyLoginItem: LoginItem {
         return launchctl(["print", service]).success ? .enabled : .disabled
     }
 
-    func register() throws {
+    private func userAgent() throws -> [String: Any] {
         guard let executable = executable,
               var properties = try PropertyListSerialization.propertyList(from: Data(contentsOf: template),
                                                                           format: nil) as? [String: Any]
         else { throw CocoaError(.fileReadCorruptFile) }
         properties.removeValue(forKey: "BundleProgram")
         properties["Program"] = executable.path
-        let data = try PropertyListSerialization.data(fromPropertyList: properties, format: .xml, options: 0)
+        return properties
+    }
+
+    // Only replace our exact old template in the same installation directory. Updating
+    // the file takes effect at the next login without starting or killing a worker now.
+    func updateRenamedApplication() throws {
+        guard FileManager.default.fileExists(atPath: plist.path) else { return }
+        let saved = try PropertyListSerialization.propertyList(from: Data(contentsOf: plist), format: nil)
+        guard let values = saved as? [String: Any], let executable,
+              let path = values["Program"] as? String else { throw CocoaError(.fileReadCorruptFile) }
+        guard path != executable.path else { return }
+        let suffix = "/umt.app/Contents/MacOS/umt"
+        guard executable.path.hasSuffix(suffix),
+              path == String(executable.path.dropLast(suffix.count)) + "/SimpleNTFS.app/Contents/MacOS/SimpleNTFS"
+        else { throw CocoaError(.fileReadInvalidFileName) }
+        let current = try userAgent()
+        var old = current
+        old["Program"] = path
+        old["ProgramArguments"] = ["SimpleNTFS", "--mount-at-login"]
+        old["EnvironmentVariables"] = ["SIMPLENTFS_LOGIN_AGENT": "1"]
+        guard NSDictionary(dictionary: values).isEqual(to: old),
+              try plist.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile == true
+        else { throw CocoaError(.fileReadCorruptFile) }
+        let data = try PropertyListSerialization.data(fromPropertyList: current, format: .xml, options: 0)
+        try data.write(to: plist, options: .atomic)
+    }
+
+    func register() throws {
+        let data = try PropertyListSerialization.data(fromPropertyList: userAgent(), format: .xml, options: 0)
         try FileManager.default.createDirectory(at: plist.deletingLastPathComponent(), withIntermediateDirectories: true)
         try data.write(to: plist, options: [.withoutOverwriting])
         let result = launchctl(["bootstrap", domain, plist.path])

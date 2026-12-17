@@ -12,6 +12,7 @@ struct MountPolicy: Codable, Equatable {
         lhs.targets.allSatisfy { uuid, target in rhs.targets[uuid]?.utf8.elementsEqual(target.utf8) == true }
     }
 
+    // Existing sudoers rules pin the installed helper to this exact path.
     static let directory = "/Library/PrivilegedHelperTools/com.local.simplentfs"
     static let executable = directory + "/SimpleNTFSHelper"
     static let file = directory + "/mounts.json"

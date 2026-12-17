@@ -3,15 +3,15 @@
 <plist version="1.0">
 <dict>
     <key>Label</key><string>com.local.simplentfs.login</string>
-    <key>BundleProgram</key><string>Contents/MacOS/SimpleNTFS</string>
+    <key>BundleProgram</key><string>Contents/MacOS/umt</string>
     <key>ProgramArguments</key>
     <array>
-        <string>SimpleNTFS</string>
+        <string>umt</string>
         <string>--mount-at-login</string>
     </array>
     <key>EnvironmentVariables</key>
     <dict>
-        <key>SIMPLENTFS_LOGIN_AGENT</key><string>1</string>
+        <key>UMT_LOGIN_AGENT</key><string>1</string>
     </dict>
     <key>LimitLoadToSessionType</key><string>Aqua</string>
     <key>RunAtLoad</key><true/>

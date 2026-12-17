@@ -10,7 +10,7 @@ private final class SimulatedItem: LoginItem {
 struct LoginSourcePathTests {
     static func main() throws {
         let fm = FileManager.default
-        let root = fm.homeDirectoryForCurrentUser.appendingPathComponent(".simplentfs-links-" + UUID().uuidString)
+        let root = fm.homeDirectoryForCurrentUser.appendingPathComponent(".umt-links-" + UUID().uuidString)
         defer { try? fm.removeItem(at: root) }
         let source = root.appendingPathComponent("Source")
         let target = root.appendingPathComponent("Target")

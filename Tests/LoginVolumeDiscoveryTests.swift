@@ -63,7 +63,7 @@ private final class Login {
 }
 
 private let root = FileManager.default.homeDirectoryForCurrentUser
-    .appendingPathComponent(".simplentfs-login-test-" + UUID().uuidString)
+    .appendingPathComponent(".umt-login-test-" + UUID().uuidString)
 
 @main
 struct LoginVolumeDiscoveryTests {

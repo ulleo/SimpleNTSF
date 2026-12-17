@@ -62,7 +62,7 @@ struct ConfigurationTests {
         expect(retainedData == invalidData, "read failure must not overwrite the existing file")
         print("PASS: adding publishes configuration, read failure never overwrites it")
         expect(!manager.validateMountPoint(home.path + "-other/Target").valid, "a sibling with the same name prefix is not inside the user directory")
-        let fixture = home.appendingPathComponent(".simplentfs-test-" + UUID().uuidString)
+        let fixture = home.appendingPathComponent(".umt-test-" + UUID().uuidString)
         try fm.createDirectory(at: fixture, withIntermediateDirectories: true)
         defer { try? fm.removeItem(at: fixture) }
         let escape = fixture.appendingPathComponent("escape")
