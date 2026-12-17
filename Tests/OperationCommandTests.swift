@@ -50,7 +50,7 @@ private func exercise(config: URL, uuid: String, target: URL, operation: VolumeO
             expect(arguments == ["-n", "-k", "-ll", "--"] + mount && deadline == 15, "check the exact future mount command")
             checkedMount = true
             let listing = """
-            Sudoers entry: /private/etc/sudoers.d/simplentfs
+            Sudoers entry: /private/etc/sudoers.d/umt
                 RunAsUsers: root
                 Options: !noexec, !setenv, !authenticate
                 Commands:

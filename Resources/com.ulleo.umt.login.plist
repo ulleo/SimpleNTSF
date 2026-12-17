@@ -2,7 +2,7 @@
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
-    <key>Label</key><string>com.local.simplentfs.login</string>
+    <key>Label</key><string>com.ulleo.umt.login</string>
     <key>BundleProgram</key><string>Contents/MacOS/umt</string>
     <key>ProgramArguments</key>
     <array>

@@ -7,6 +7,9 @@ BUILD_DIR="${UMT_BUILD_DIR:-${SIMPLENTFS_BUILD_DIR:-$SCRIPT_DIR/.build}}"
 APP_BUNDLE="${UMT_APP_DIR:-${SIMPLENTFS_APP_DIR:-$SCRIPT_DIR/apps/umt.app}}"
 SDK="${SDKROOT:-$(xcrun --show-sdk-path)}"
 APP_VERSION="$(awk -F '"' '/static let appVersion =/ { print $2 }' "$SOURCES_DIR/Utilities/Constants.swift")"
+BUNDLE_ID="$(awk -F '"' '/static let bundleIdentifier =/ { print $2 }' "$SOURCES_DIR/Utilities/Constants.swift")"
+agent="$BUNDLE_ID.login.plist"
+[[ "$BUNDLE_ID" == "com.ulleo.umt" && "$(plutil -extract Label raw -o - "$SCRIPT_DIR/Resources/$agent")" == "$BUNDLE_ID.login" ]] || exit 1
 if [[ ! "$APP_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
     echo "Invalid app version: $APP_VERSION" >&2
     exit 1
@@ -28,7 +31,7 @@ swiftc -sdk "$SDK" -target arm64-apple-macos12.0 -O -whole-module-optimization \
     "$SOURCES_DIR/Utilities"/{Constants,MountPoint}.swift \
     "$SOURCES_DIR/Services"/{CommandRunner,LoginMountPoint,MountPolicy,RestrictedOperation,VolumeQuery}.swift \
     -o "$STAGING_DIR/umtHelper"
-codesign --force --sign - --options runtime "$STAGING_DIR/umtHelper"
+codesign --force --sign - --identifier "$BUNDLE_ID.helper" --options runtime "$STAGING_DIR/umtHelper"
 
 # Pin the signed helper in the main executable before either file enters the app bundle.
 helper_digest="$(/usr/bin/shasum -a 256 < "$STAGING_DIR/umtHelper" | /usr/bin/awk '{print $1}')"
@@ -49,7 +52,7 @@ cat > "$APP_BUNDLE/Contents/Info.plist" << PLIST
 <plist version="1.0">
 <dict>
     <key>CFBundleExecutable</key><string>umt</string>
-    <key>CFBundleIdentifier</key><string>com.local.simplentfs</string>
+    <key>CFBundleIdentifier</key><string>$BUNDLE_ID</string>
     <key>CFBundleName</key><string>umt</string>
     <key>CFBundleShortVersionString</key><string>$APP_VERSION</string>
     <key>CFBundleVersion</key><string>$APP_VERSION</string>
@@ -60,8 +63,8 @@ cat > "$APP_BUNDLE/Contents/Info.plist" << PLIST
 </dict>
 </plist>
 PLIST
-agent="com.local.simplentfs.login.plist"
 mkdir -p "$APP_BUNDLE/Contents/Library/LaunchAgents"
+rm -f "$APP_BUNDLE/Contents/Library/LaunchAgents/com.local.simplentfs.login.plist"
 cp "$SCRIPT_DIR/Resources/$agent" "$APP_BUNDLE/Contents/Library/LaunchAgents/$agent"
 # Sign the complete local bundle, including the template for the user's LaunchAgent.
 codesign --force --sign - "$APP_BUNDLE"

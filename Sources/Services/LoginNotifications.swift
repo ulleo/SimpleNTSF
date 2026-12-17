@@ -42,7 +42,7 @@ extension LoginNotifications {
 struct SystemLoginNotifications: LoginNotifications {
     private var center: UNUserNotificationCenter? {
         guard Bundle.main.bundleURL.pathExtension == "app",
-              Bundle.main.bundleIdentifier == "com.local.simplentfs" else { return nil }
+              Bundle.main.bundleIdentifier == Constants.bundleIdentifier else { return nil }
         return .current()
     }
 

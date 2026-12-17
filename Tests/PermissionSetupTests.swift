@@ -104,17 +104,26 @@ struct PermissionSetupTests {
         for path in ["private/etc/sudoers.d", "Library/PrivilegedHelperTools"] {
             try manager.createDirectory(at: root.appendingPathComponent(path), withIntermediateDirectories: true)
         }
-        let rule = root.appendingPathComponent("private/etc/sudoers.d/simplentfs")
+        let rules = root.appendingPathComponent("private/etc/sudoers.d")
+        let rule = rules.appendingPathComponent("umt")
+        let oldRule = rules.appendingPathComponent("simplentfs")
         let dir = root.appendingPathComponent(MountPolicy.directory)
         let installed = root.appendingPathComponent(MountPolicy.executable)
         let approved = root.appendingPathComponent(MountPolicy.file)
+        let tools = dir.deletingLastPathComponent()
+        let oldDir = tools.appendingPathComponent("com.local.simplentfs")
+        let oldHelper = oldDir.appendingPathComponent("SimpleNTFSHelper")
+        let oldPolicy = oldDir.appendingPathComponent("mounts.json")
+        let oldEntry = "alice ALL=(root) NOPASSWD: NOSETENV: EXEC: /Library/PrivilegedHelperTools/com.local.simplentfs/SimpleNTFSHelper\n"
+        let previous = MountPolicy(uid: getuid(), home: policy.home, targets: ["OLD": "/Users/alice/Old"])
+        let oldPolicyData = try JSONEncoder().encode(previous)
         let mock = """
         mock_read_as_user() { shift 4; "$@"; }
         mock_user() { echo '\(getuid())'; }
         """
         func run(_ script: String, succeeds: Bool = true) {
             let sandbox = script
-                .replacingOccurrences(of: "rule='/private/etc/sudoers.d/simplentfs'", with: "rule='\(rule.path)'")
+                .replacingOccurrences(of: "rule='/private/etc/sudoers.d/umt'", with: "rule='\(rule.path)'")
                 .replacingOccurrences(of: "dir='\(MountPolicy.directory)'", with: "dir='\(dir.path)'")
                 .replacingOccurrences(of: "directory /private", with: "directory \(root.path)/private")
                 .replacingOccurrences(of: "directory /Library", with: "directory \(root.path)/Library")
@@ -137,25 +146,37 @@ struct PermissionSetupTests {
             }
         }
 
-        func writeRule(_ contents: String) throws {
-            try Data(contents.utf8).write(to: rule, options: .atomic)
-            try manager.setAttributes([.posixPermissions: 0o440], ofItemAtPath: rule.path)
+        func writeRule(_ contents: String, to file: URL) throws {
+            try Data(contents.utf8).write(to: file, options: .atomic)
+            try manager.setAttributes([.posixPermissions: 0o440], ofItemAtPath: file.path)
         }
-        func readRule() throws -> String { try String(contentsOf: rule, encoding: .utf8) }
+        func createOldGrant() throws {
+            try writeRule(oldEntry, to: oldRule)
+            try manager.createDirectory(at: oldDir, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o755])
+            try Data("previous helper".utf8).write(to: oldHelper)
+            try manager.setAttributes([.posixPermissions: 0o755], ofItemAtPath: oldHelper.path)
+            try oldPolicyData.write(to: oldPolicy)
+            try manager.setAttributes([.posixPermissions: 0o600], ofItemAtPath: oldPolicy.path)
+        }
 
+        let currentFiles = [rule, installed, approved]
+        let oldFiles = [oldRule, oldHelper, oldPolicy]
+        let failedPublish = install.replacingOccurrences(of: "\nverify_install \"$dir\" \"$rule\"", with: "\nexit 1")
         run(install)
-        let files = try [rule, installed, approved].map { try Data(contentsOf: $0) }
+        let files = try currentFiles.map { try Data(contentsOf: $0) }
         let expectedHelper = try Data(contentsOf: helper)
         let expectedPolicy = try JSONDecoder().decode(MountPolicy.self, from: files[2])
         precondition(files[0] == Data(generated.utf8) && files[1] == expectedHelper && expectedPolicy == policy)
-        let lock = root.appendingPathComponent("private/etc/sudoers.d/.simplentfs.lock")
-        try manager.createDirectory(at: lock, withIntermediateDirectories: false)
-        run(install, succeeds: false)
-        run(revoke, succeeds: false)
-        try manager.removeItem(at: lock)
+        for name in [".umt.lock", ".simplentfs.lock"] {
+            let lock = rules.appendingPathComponent(name)
+            try manager.createDirectory(at: lock, withIntermediateDirectories: false)
+            run(install, succeeds: false)
+            run(revoke, succeeds: false)
+            try manager.removeItem(at: lock)
+        }
         run(install)
-        run(install.replacingOccurrences(of: "\nverify_install \"$dir\" \"$rule\"", with: "\nexit 1"), succeeds: false)
-        let restored = try [rule, installed, approved].map { try Data(contentsOf: $0) }
+        run(failedPublish, succeeds: false)
+        let restored = try currentFiles.map { try Data(contentsOf: $0) }
         precondition(files == restored, "发布失败后必须恢复全部文件")
         try Data("{\"uid\":0}".utf8).write(to: approved)
         run(install, succeeds: false)
@@ -167,8 +188,48 @@ struct PermissionSetupTests {
         run(revoke)
         precondition(!manager.fileExists(atPath: rule.path) && !manager.fileExists(atPath: dir.path))
 
+        try createOldGrant()
+        let originalFiles = try oldFiles.map { try Data(contentsOf: $0) }
+        run(failedPublish, succeeds: false)
+        let restoredOld = try oldFiles.map { try Data(contentsOf: $0) }
+        precondition(restoredOld == originalFiles && !manager.fileExists(atPath: rule.path) && !manager.fileExists(atPath: dir.path),
+                     "迁移发布失败后必须按原路径恢复旧授权、助手和策略")
+        run(install)
+        let migrated = try currentFiles.map { try Data(contentsOf: $0) }
+        precondition(migrated == files && !manager.fileExists(atPath: oldRule.path) && !manager.fileExists(atPath: oldDir.path),
+                     "迁移后只保留新授权、助手和策略")
+
+        try createOldGrant()
+        run(install, succeeds: false)
+        run(revoke, succeeds: false)
+        let unchanged = try (currentFiles + oldFiles).map { try Data(contentsOf: $0) }
+        precondition(unchanged == files + originalFiles, "新旧授权并存时必须保留两套文件")
+        try manager.removeItem(at: rule)
+        try manager.removeItem(at: dir)
+        let customGrant = oldEntry + "# custom"
+        try writeRule(customGrant, to: oldRule)
+        run(install, succeeds: false)
+        run(revoke, succeeds: false)
+        let retainedGrant = try oldFiles.map { try Data(contentsOf: $0) }
+        precondition(retainedGrant == [Data(customGrant.utf8), originalFiles[1], originalFiles[2]])
+        try writeRule(oldEntry, to: oldRule)
+        for source in ["sourceRule", "sourceDir"] {
+            // Simulate a successful move that left one of the old paths in place.
+            let incomplete = revoke.replacingOccurrences(of: "/bin/mv \"$\(source)\"", with: "/usr/bin/true \"$\(source)\"")
+            run(incomplete, succeeds: false)
+            let restored = try oldFiles.map { try Data(contentsOf: $0) }
+            precondition(restored == originalFiles, "旧版授权未完全撤销时须报告失败并恢复原文件")
+        }
+        run(revoke)
+        precondition(!manager.fileExists(atPath: oldRule.path) && !manager.fileExists(atPath: oldDir.path))
+
+        try writeRule(legacy, to: rule)
+        run(install, succeeds: false)
+        run(revoke, succeeds: false)
+        try manager.removeItem(at: rule)
+
         let original = " \t" + legacy.replacingOccurrences(of: ", ", with: ",\t") + "  "
-        try writeRule(original)
+        try writeRule(original, to: oldRule)
         run(install.replacingOccurrences(of: "/usr/sbin/visudo -cf", with: "/usr/bin/false"), succeeds: false)
         run(install.replacingOccurrences(of: "/usr/bin/base64 -D", with: "/bin/cat"), succeeds: false)
         try Data("changed".utf8).write(to: helper)
@@ -180,29 +241,29 @@ struct PermissionSetupTests {
         run(install, succeeds: false)
         try manager.removeItem(at: helper)
         try manager.moveItem(at: renamed, to: helper)
-        let beforeMigration = try readRule()
+        let beforeMigration = try String(contentsOf: oldRule, encoding: .utf8)
         precondition(beforeMigration == original, "授权期间助手或策略变化时必须保留旧规则")
         run(install)
+        precondition(!manager.fileExists(atPath: oldRule.path))
         run(revoke)
-        let tools = dir.deletingLastPathComponent()
         try manager.removeItem(at: tools)
-        try writeRule(legacy)
+        try writeRule(legacy, to: oldRule)
         run(revoke)
-        precondition(!manager.fileExists(atPath: rule.path) && !manager.fileExists(atPath: tools.path),
+        precondition(!manager.fileExists(atPath: oldRule.path) && !manager.fileExists(atPath: tools.path),
                      "removing an old rule must not require or create a helper parent")
         try manager.createDirectory(at: tools, withIntermediateDirectories: false)
-        try writeRule(legacy.replacingOccurrences(of: "EXEC:", with: "NOEXEC:"))
+        try writeRule(legacy.replacingOccurrences(of: "EXEC:", with: "NOEXEC:"), to: oldRule)
         run(revoke)
-        for custom in [legacy + "\n# custom", legacy + "\0", legacy.replacingOccurrences(of: "alice", with: "bob"),
+        for custom in [generated, legacy + "\n# custom", legacy + "\0", legacy.replacingOccurrences(of: "alice", with: "bob"),
                        generated + legacy, "%admin ALL=(ALL) NOPASSWD: /usr/sbin/diskutil"] {
-            try writeRule(custom)
+            try writeRule(custom, to: oldRule)
             run(install, succeeds: false)
             run(revoke, succeeds: false)
-            let retained = try readRule()
+            let retained = try String(contentsOf: oldRule, encoding: .utf8)
             precondition(retained == custom, "不得覆盖或删除其他用户和未知规则")
         }
-        try manager.removeItem(at: rule)
-        try manager.createSymbolicLink(at: rule, withDestinationURL: helper)
+        try manager.removeItem(at: oldRule)
+        try manager.createSymbolicLink(at: oldRule, withDestinationURL: helper)
         run(install, succeeds: false)
         run(revoke, succeeds: false)
     }

@@ -52,7 +52,7 @@ private final class Fixture {
                 authorizationChecks += 1
                 precondition(timeout == 15 && requests.isEmpty)
                 let listing = """
-                Sudoers entry: /private/etc/sudoers.d/simplentfs
+                Sudoers entry: /private/etc/sudoers.d/umt
                     RunAsUsers: root
                     Options: !noexec, !setenv, !authenticate
                     Commands:

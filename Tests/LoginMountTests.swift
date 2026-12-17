@@ -29,7 +29,7 @@ private func helper(_ action: String, _ uuid: String, _ device: String, _ target
 
 private func sudoListing(_ command: [String], options: String = "!noexec, !setenv, !authenticate") -> Data {
     let listing = """
-        Sudoers entry: /private/etc/sudoers.d/simplentfs
+        Sudoers entry: /private/etc/sudoers.d/umt
             RunAsUsers: root
             Options: \(options)
             Commands:

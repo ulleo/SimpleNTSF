@@ -155,23 +155,26 @@ struct LoginTaskTests {
         }
         precondition(login().setEnabled(true).isOn && runs == 3)
         item.onRegister = nil
-        _ = login().setEnabled(false)
         print("PASS: starting during registration returns immediately without running the task")
         var loaded = false
         let template = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
-            .appendingPathComponent("Resources/com.local.simplentfs.login.plist")
-        let plist = directory.appendingPathComponent("LaunchAgents/com.local.simplentfs.login.plist")
+            .appendingPathComponent("Resources/com.ulleo.umt.login.plist")
+        let plist = directory.appendingPathComponent("LaunchAgents/com.ulleo.umt.login.plist")
+        let previous = directory.appendingPathComponent("LaunchAgents/com.local.simplentfs.login.plist")
+        var previousLoaded = false
         let executable = directory.appendingPathComponent("My Apps/umt.app/Contents/MacOS/umt")
         try FileManager.default.createDirectory(at: executable.deletingLastPathComponent(), withIntermediateDirectories: true)
         try FileManager.default.copyItem(at: Bundle.main.executableURL!, to: executable)
         let legacy = LoginTask.loginItem(plist: plist, template: template, executable: executable) { path, arguments, _ in
             precondition(path == "/bin/launchctl")
             let domain = "gui/\(getuid())"
-            let service = domain + "/com.local.simplentfs.login"
+            let service = domain + "/com.ulleo.umt.login"
             switch arguments {
             case ["bootstrap", domain, plist.path]: loaded = true
             case ["bootout", service]: loaded = false
             case ["print", service]: return CommandResult(outcome: .exited(loaded ? 0 : 113))
+            case ["print", domain + "/com.local.simplentfs.login"]:
+                return CommandResult(outcome: .exited(previousLoaded ? 0 : 113))
             default: fatalError("unexpected launchctl arguments: \(arguments)")
             }
             return CommandResult(outcome: .exited(0))
@@ -191,39 +194,45 @@ struct LoginTaskTests {
             precondition(!(signedItem() is LegacyLoginItem), "a signed installation uses the bundled agent")
         }
         let olderMac = LoginTask(directory: directory, item: legacy, session: { session })
+        try FileManager.default.createDirectory(at: previous.deletingLastPathComponent(), withIntermediateDirectories: true)
+        let custom = try PropertyListSerialization.data(fromPropertyList: [
+            "Label": "com.local.simplentfs.login", "Program": "/custom/agent", "KeepAlive": true
+        ], format: .xml, options: 0)
+        try custom.write(to: previous)
+        precondition(!olderMac.setting().isOn, "the saved preference alone cannot enable the new login item")
+        guard case .failure(let conflict) = olderMac.setEnabled(true).status else {
+            fatalError("the old user agent must block new registration")
+        }
+        precondition(conflict.contains("旧版") && !olderMac.setting().isOn && !loaded)
+        _ = olderMac.setEnabled(false)
+        let untouched = try Data(contentsOf: previous)
+        precondition(untouched == custom && !FileManager.default.fileExists(atPath: plist.path))
+        try FileManager.default.removeItem(at: previous)
+        previousLoaded = true
+        precondition(!olderMac.setEnabled(true).isOn && !loaded, "a loaded old agent also blocks registration")
+        previousLoaded = false
+        print("PASS: a previous login item prevents duplicate registration and remains untouched")
         precondition(olderMac.setEnabled(true).isOn && loaded)
         precondition(signedItem() is LegacyLoginItem, "keep managing an existing user agent after upgrading")
         let properties = try PropertyListSerialization.propertyList(from: Data(contentsOf: plist), format: nil) as! [String: Any]
+        precondition(properties["Label"] as? String == "com.ulleo.umt.login")
         precondition(properties["Program"] as? String == executable.path && properties["BundleProgram"] == nil)
         precondition(properties["RunAtLoad"] as? Bool == true && properties["KeepAlive"] == nil)
         let arguments = properties["ProgramArguments"] as! [String]
         let environment = properties["EnvironmentVariables"] as! [String: String]
         precondition(arguments == ["umt", "--mount-at-login"] && environment == ["UMT_LOGIN_AGENT": "1"])
-        var previous = properties
-        previous["Program"] = directory.appendingPathComponent("My Apps/SimpleNTFS.app/Contents/MacOS/SimpleNTFS").path
-        previous["ProgramArguments"] = ["SimpleNTFS", "--mount-at-login"]
-        previous["EnvironmentVariables"] = ["SIMPLENTFS_LOGIN_AGENT": "1"]
-        func installPrevious(_ fields: [String: Any]) throws -> Data {
-            let data = try PropertyListSerialization.data(fromPropertyList: fields, format: .xml, options: 0)
-            try data.write(to: plist, options: .atomic)
-            return data
-        }
-        var custom = previous
-        custom["KeepAlive"] = true
-        let original = try installPrevious(custom)
-        guard case .failure = olderMac.setting().status else { fatalError("custom login item must be flagged") }
-        let untouched = try Data(contentsOf: plist)
-        precondition(untouched == original, "do not replace customized agents")
-        _ = try installPrevious(previous)
         loaded = false
         precondition(olderMac.setting().status == .disabledBySystem && !loaded)
-        let migrated = try PropertyListSerialization.propertyList(from: Data(contentsOf: plist), format: nil) as! NSDictionary
-        precondition(migrated.isEqual(to: properties), "upgrade must point at umt and retain the one-shot arguments")
         loaded = true
         precondition(olderMac.setting().status == .normal)
         _ = olderMac.launch(arguments: Array(arguments.dropFirst()), launchedByAgent: true) { _ in runs += 1 }
         precondition(runs == 3, "upgrading must not replay this login")
-        print("PASS: upgrade redirects the old agent without re-enabling it, replacing custom settings or replaying work")
+        session = "conflict"
+        previousLoaded = true
+        _ = olderMac.launch(arguments: Array(arguments.dropFirst()), launchedByAgent: true) { _ in runs += 1 }
+        previousLoaded = false
+        _ = olderMac.launch(arguments: Array(arguments.dropFirst()), launchedByAgent: true) { _ in runs += 1 }
+        precondition(runs == 3, "resolving an old registration must not replay a skipped login")
         session = "eighth"
         let action = olderMac.launch(arguments: Array(arguments.dropFirst()),
                                      launchedByAgent: environment["UMT_LOGIN_AGENT"] == "1") { _ in runs += 1 }
