@@ -137,11 +137,13 @@ SDKROOT=/Library/Developer/CommandLineTools/SDKs/MacOSX26.5.sdk ./test.sh
 
 ## 尚待人工验收
 
-2026-10-19 的 [NTFS 挂载、卸载和重新挂载实测](docs/architecture-plan.md)使用旧授权和第三方驱动。真实 plist 样例覆盖 macOS 27 的 NTFS、HFS+、exFAT 卷详情。当前源码仍需独立验收以下项目。
+2026-10-19 的 [NTFS 挂载、卸载和重新挂载实测](docs/architecture-plan.md)使用旧授权和第三方驱动。真实 plist 样例覆盖 macOS 27 的 NTFS、HFS+、exFAT 卷详情。
 
-- 受限挂载助手对 HFS+、exFAT、APFS、FAT32 的挂载、卸载及重新挂载，以及 NTFS 的普通卸载和拒绝重新挂载。
-- 管理员批准、取消、更新、旧规则迁移和撤销后的实际授权范围，含未获批准的卷或目标被拒绝。
-- [登录后自动挂载](docs/login-acceptance.md)的真实登录、三卷操作和通知。
+2026-12-17 在 macOS 27.3 上[实测受限挂载助手](docs/login-acceptance.md)，确认 HFS+ 外置卷可普通卸载、挂载，并在重启登录后自动重新挂载到目标挂载点。另一条配置离线。以下项目仍待实测。
+
+- 受限挂载助手对 exFAT、APFS、FAT32 的挂载、卸载及重新挂载，以及 NTFS 的普通卸载和拒绝重新挂载。
+- 管理员取消、更新和撤销授权后的实际授权范围，以及未获批准的卷被拒绝。
+- 登录后自动挂载的完整三卷流程、真实通知送达及证书签名版的登录项注册。
 - 真实文件读写需另行明确测试目录和允许的文件操作；不默认格式化或修改现有文件。
 - macOS 12 上运行及真实 diskutil plist 捕获，以及其他文件系统真实介质验证；合成样例不代表真实字段结构已验证。
 
