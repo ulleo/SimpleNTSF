@@ -25,6 +25,26 @@ enum MountAccess {
         var requiresSource: Bool { self == .unmount || self == .remountUnmount }
     }
 
+    // sudo reports the helper's exit, not the diskutil process it was waiting for.
+    // Mount drivers replace the helper via execve and own their exit codes.
+    private enum UnmountTimeout: Int32 {
+        case exited = 124, exitUnconfirmed = 125
+    }
+
+    // All actions can fail while identifying the volume. An exit code alone could also
+    // come from a mount driver, so require the helper's exact diagnostic as well.
+    private static let queryTimeout = (status: Int32(123), marker: "UMT_VOLUME_QUERY_TIMED_OUT")
+
+    static func helperFailureStatus(_ result: CommandResult) -> Int32 {
+        if result.outcome == .volumeQueryTimedOut { return queryTimeout.status }
+        guard result.outcome == .timedOut else { return 1 }
+        return (result.processExited ? UnmountTimeout.exited : .exitUnconfirmed).rawValue
+    }
+
+    static func helperFailureMessage(_ result: CommandResult) -> String {
+        result.outcome == .volumeQueryTimedOut ? queryTimeout.marker : result.operationFailureMessage
+    }
+
     private static func arguments(_ action: Action, disk: DiskInfo) -> [String]? {
         guard let format = disk.fileSystemType.flatMap(VolumeFileSystem.init(name:)) else { return nil }
         let args = [MountPolicy.executable, action.rawValue, disk.uuid,
@@ -36,7 +56,25 @@ enum MountAccess {
         guard let args = arguments(action, disk: disk) else {
             return CommandResult(outcome: .launchFailed("无法确认文件系统"))
         }
-        return execute("/usr/bin/sudo", ["-n", "-k", "--"] + args, 45)
+        let result = execute("/usr/bin/sudo", ["-n", "-k", "--"] + args, 45)
+        guard case .exited(let status) = result.outcome else { return result }
+        if status == queryTimeout.status {
+            // sudo can add diagnostics. Only consume a complete, LF-terminated marker line.
+            var start = result.stderr.startIndex
+            for end in result.stderr.indices where result.stderr[end] == 0x0a {
+                if result.stderr[start..<end].elementsEqual(queryTimeout.marker.utf8) {
+                    var diagnostics = result.stderr
+                    diagnostics.removeSubrange(start...end)
+                    return CommandResult(outcome: .volumeQueryTimedOut, stdout: result.stdout, stderr: diagnostics,
+                                         processExited: result.processExited, outputComplete: result.outputComplete)
+                }
+                start = end + 1
+            }
+        }
+        guard action.requiresSource, let timeout = UnmountTimeout(rawValue: status) else { return result }
+        return CommandResult(outcome: .timedOut, stdout: result.stdout, stderr: result.stderr,
+                             processExited: result.processExited && timeout == .exited,
+                             outputComplete: result.outputComplete)
     }
 
     enum AuthorizationIssue: String {

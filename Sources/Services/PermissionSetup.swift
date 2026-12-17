@@ -8,6 +8,7 @@ final class PermissionSetup: ObservableObject {
     enum Result: Equatable {
         case configured
         case revoked
+        case cleanupIncomplete(revoked: Bool)
         case cancelled
         case unconfirmed(String)
         case failed(String)
@@ -17,6 +18,8 @@ final class PermissionSetup: ObservableObject {
             switch self {
             case .configured: return "已核实受限挂载助手和授权配置，实际授权以命令执行结果为准。"
             case .revoked: return "已撤销 umt 专用授权。"
+            case .cleanupIncomplete(let revoked):
+                return (revoked ? "已撤销" : "已更新") + " umt 专用授权，但部分旧文件或临时目录未清理，请管理员检查。"
             case .unconfirmed(let message): return "权限更改结果未确认：" + message + "。请重新检查配置。"
             case .cancelled: return "已取消权限更改"
             case .failed(let message): return "权限更改失败：" + message
@@ -51,15 +54,15 @@ final class PermissionSetup: ObservableObject {
         status = readStatus()
     }
 
-    func configure(policy: MountPolicy, completion: ((Result) -> Void)? = nil) {
-        change(policy: policy, completion: completion)
+    func configure(policy: MountPolicy, includeNTFS: Bool = false, completion: ((Result) -> Void)? = nil) {
+        change(policy: policy, includeNTFS: includeNTFS, completion: completion)
     }
 
     func revoke(completion: ((Result) -> Void)? = nil) {
-        change(policy: nil, completion: completion)
+        change(policy: nil, includeNTFS: false, completion: completion)
     }
 
-    private func change(policy: MountPolicy?, completion: ((Result) -> Void)?) {
+    private func change(policy: MountPolicy?, includeNTFS: Bool, completion: ((Result) -> Void)?) {
         precondition(Thread.isMainThread)
         guard !isConfiguring else { return }
         isConfiguring = true
@@ -67,8 +70,19 @@ final class PermissionSetup: ObservableObject {
         DispatchQueue.global(qos: .userInitiated).async {
             let outcome: (PermissionConfiguration.Status, Result)
             do {
+                // Foundation can shorten /private/var back to /var, a symlink
+                // rejected by the same O_NOFOLLOW_ANY check used for the helper.
+                let temporary = try MountPoint.resolvedPath(FileManager.default.temporaryDirectory.path)
+                let folder = URL(fileURLWithPath: temporary).appendingPathComponent(UUID().uuidString)
+                if includeNTFS {
+                    try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false,
+                                                            attributes: [.posixPermissions: 0o700])
+                }
+                defer { if includeNTFS { try? FileManager.default.removeItem(at: folder) } }
+                let driver = try includeNTFS ? NTFSInstallation.prepare(in: folder) : [:]
                 let shell = try PermissionScript.make(username: self.username, helper: self.helper,
-                                                      expectedSHA256: self.helperSHA256, policy: policy)
+                                                      expectedSHA256: self.helperSHA256, policy: policy,
+                                                      driverFolder: folder, driver: driver)
                 let command = self.execute("/usr/bin/osascript", ["-e", Self.authorizationScript, shell], Self.administratorTimeout)
                 outcome = self.verify(command, revoking: policy == nil)
             } catch {
@@ -91,15 +105,18 @@ final class PermissionSetup: ObservableObject {
             default: return (readStatus(), .unconfirmed(command.message))
             }
         }
-        let output = String(decoding: command.stdout, as: UTF8.self)
-        let marker = output.trimmingCharacters(in: .newlines)
+        var marker = String(decoding: command.stdout, as: UTF8.self).trimmingCharacters(in: .newlines)
         if marker == Self.cancellationMarker { return (readStatus(), .cancelled) }
+        let warning = "\n" + PermissionScript.cleanupIncomplete
+        let cleanupIncomplete = marker.hasSuffix(warning)
+        if cleanupIncomplete { marker.removeLast(warning.count) }
         if revoking {
             guard marker == PermissionScript.revoked else { return (readStatus(), .unconfirmed("撤销结果不完整")) }
-            return (.missing, .revoked)
+            return (.missing, cleanupIncomplete ? .cleanupIncomplete(revoked: true) : .revoked)
         }
-        let status = PermissionConfiguration.status(content: output, username: username)
-        return (status, status == .configured ? .configured : .failed(status.message))
+        let status = PermissionConfiguration.status(content: marker, username: username)
+        guard status == .configured else { return (status, .failed(status.message)) }
+        return (status, cleanupIncomplete ? .cleanupIncomplete(revoked: false) : .configured)
     }
 
     private static let cancellationMarker = "UMT_AUTH_CANCELLED"
@@ -115,12 +132,14 @@ final class PermissionSetup: ObservableObject {
     """
 }
 
-/// The privileged shell receives the exact expected policy and both digests before prompting.
+/// The privileged shell receives the exact expected policy and all digests before prompting.
 /// It never runs the bundled helper. Only a fully staged, verified copy can become authorized.
-private enum PermissionScript {
+enum PermissionScript {
     static let revoked = "UMT_REVOKED"
+    static let cleanupIncomplete = "UMT_CLEANUP_INCOMPLETE"
 
-    static func make(username: String, helper: URL, expectedSHA256: String, policy: MountPolicy?) throws -> String {
+    static func make(username: String, helper: URL, expectedSHA256: String, policy: MountPolicy?,
+                     driverFolder: URL, driver: [String: String]) throws -> String {
         let entry = try PermissionConfiguration.generatedContent(username: username)
         let current = quote(PermissionConfiguration.normalized(entry))
         let previous = quote(PermissionConfiguration.normalized(PermissionConfiguration.previousHelperRule(username: username)))
@@ -132,7 +151,10 @@ private enum PermissionScript {
         """ : """
         if [ ! -L "$parent" ] && [ ! -e "$parent" ]; then /bin/mkdir -m 755 "$parent"; fi
         """
-        let prepare = try policy.map { try stage(helper: helper, expectedSHA256: expectedSHA256, policy: $0, entry: entry) } ?? ""
+        let prepare = try policy.map {
+            try stage(helper: helper, expectedSHA256: expectedSHA256, policy: $0, entry: entry,
+                      driverFolder: driverFolder, driver: driver)
+        } ?? ""
         let publish = policy == nil ? """
         ! exists "$rule" && ! exists "$dir" && ! exists "$previousRule" && ! exists "$previousDir" || fail '无法核实撤销结果'
         /usr/bin/printf '%s\\n' \(quote(revoked))
@@ -161,7 +183,7 @@ private enum PermissionScript {
         sourceDir="$dir"
         helperName=umtHelper
         previousLocked=0
-        exists() { [ -e "$1" ] || [ -L "$1" ]; }
+        exists() { [ -L "$1" ] || [ -e "$1" ]; }
         fail() { echo "$1" >&2; exit 1; }
         trusted() {
             [ ! -L "$1" ] || fail '拒绝权限路径中的符号链接'
@@ -196,29 +218,44 @@ private enum PermissionScript {
         /bin/mkdir "$lock" || fail '正在处理另一项权限更改，请稍后重试'
         work=''
         publishing=0
+        rollback() {
+            if [ "$publishing" = 1 ]; then
+                /bin/rm -f "$rule" || return 1
+                if [ -d "$dir" ]; then /bin/mv "$dir" "$work/new" || return 1; fi
+            fi
+            if [ -n "$work" ] && [ -d "$work/old" ]; then
+                /bin/mv "$work/old" "$sourceDir" || return 1
+            fi
+            if [ -f "$lock/old" ]; then /bin/mv "$lock/old" "$sourceRule" || return 1; fi
+        }
+        cleanup() { "$@" || cleanupFailed=1; }
         finish() {
             result=$?
             trap - EXIT HUP INT TERM
-            if [ "$result" -ne 0 ]; then
-                if [ "$publishing" = 1 ]; then
-                    /bin/rm -f "$rule"
-                    if [ -d "$dir" ]; then /bin/mv "$dir" "$work/new"; fi
-                fi
-                if [ -n "$work" ] && [ -d "$work/old" ]; then /bin/mv "$work/old" "$sourceDir"; fi
-                if [ -f "$lock/old" ]; then /bin/mv "$lock/old" "$sourceRule"; fi
+            if [ "$result" -ne 0 ] && ! rollback; then
+                # Keep both locks and any remaining backups for manual recovery.
+                echo "原授权恢复未完成，已保留备份，请管理员检查 $work 和 $lock" >&2
+                exit "$result"
             fi
+            cleanupFailed=0
             if [ -n "$work" ]; then
                 for item in "$work/new" "$work/old"; do
+                    if [ "$result" -ne 0 ] && [ "$item" = "$work/old" ]; then continue; fi
                     if [ -d "$item" ]; then
-                        /bin/rm -f "$item/umtHelper" "$item/$helperName" "$item/mounts.json"
-                        /bin/rmdir "$item"
+                        cleanup /bin/rm -f "$item/umtHelper" "$item/$helperName" "$item/mounts.json"
+                        for name in \(NTFSDriver.files.joined(separator: " ")); do cleanup /bin/rm -f "$item/$name"; done
+                        cleanup /bin/rmdir "$item"
                     fi
                 done
-                /bin/rmdir "$work"
+                cleanup /bin/rmdir "$work"
             fi
-            /bin/rm -f "$lock/new" "$lock/old"
-            if [ "$previousLocked" = 1 ]; then /bin/rmdir "$previousLock"; fi
-            /bin/rmdir "$lock"
+            cleanup /bin/rm -f "$lock/new"
+            if [ "$result" -eq 0 ]; then cleanup /bin/rm -f "$lock/old"; fi
+            if [ "$previousLocked" = 1 ]; then cleanup /bin/rmdir "$previousLock"; fi
+            cleanup /bin/rmdir "$lock"
+            if [ "$result" -eq 0 ] && [ "$cleanupFailed" = 1 ]; then
+                /usr/bin/printf '%s\\n' \(quote(cleanupIncomplete))
+            fi
             exit "$result"
         }
         trap finish EXIT
@@ -245,12 +282,23 @@ private enum PermissionScript {
                 *) fail '专用权限文件含其他用户或自定义规则，已保留原配置' ;;
             esac
         fi
+        hasDriver=0
         if [ "$kind" = current ]; then
             helper_directory "$sourceDir"
             file "$sourceDir/$helperName" 755
             file "$sourceDir/mounts.json" 600
             [ "$(/usr/bin/plutil -extract uid raw -expect integer -o - "$sourceDir/mounts.json")" = '\(getuid())' ] || fail '已有策略不属于当前用户'
             for item in "$sourceDir"/* "$sourceDir"/.[!.]* "$sourceDir"/..?*; do
+                if [ "$sourceDir" = "$dir" ]; then
+                    case "${item##*/}" in
+                        \(NTFSDriver.files.joined(separator: "|")))
+                            # Replacing or revoking only unlinks these names. Verify
+                            # ownership, modes and contents before reuse below.
+                            [ -L "$item" ] || [ -f "$item" ] || fail 'NTFS 驱动文件类型无效'
+                            hasDriver=1
+                            continue ;;
+                    esac
+                fi
                 case "$item" in "$sourceDir/$helperName"|"$sourceDir/mounts.json") continue ;; esac
                 [ ! -e "$item" ] && [ ! -L "$item" ] || fail '助手目录包含未知文件'
             done
@@ -265,9 +313,8 @@ private enum PermissionScript {
         """
     }
 
-    private static func stage(helper: URL, expectedSHA256: String, policy: MountPolicy, entry: String) throws -> String {
-        guard policy.uid == getuid(), policy.uid != 0 else { throw PermissionConfiguration.GenerationError.unsupportedUsername }
-        let descriptor = open(helper.path, O_RDONLY | O_NOFOLLOW_ANY | O_NONBLOCK)
+    private static func checkedSize(of executable: URL, expectedSHA256: String) throws -> Int {
+        let descriptor = open(executable.path, O_RDONLY | O_NOFOLLOW_ANY | O_NONBLOCK)
         guard descriptor >= 0 else { throw CocoaError(.fileReadNoSuchFile) }
         let source = FileHandle(fileDescriptor: descriptor, closeOnDealloc: true)
         defer { try? source.close() }
@@ -276,33 +323,94 @@ private enum PermissionScript {
               info.st_size > 0, info.st_size < 16 * 1024 * 1024,
               let bytes = try source.read(upToCount: Int(info.st_size) + 1), bytes.count == info.st_size,
               digest(bytes) == expectedSHA256 else {
-            throw MountPoint.Invalid(message: "挂载助手与当前构建不匹配，请从可信来源重新安装完整应用。")
+            throw MountPoint.Invalid(message: "挂载助手或 NTFS 驱动与当前构建不匹配，请从可信来源重新安装完整应用。")
         }
+        return bytes.count
+    }
+
+    private static func stage(helper: URL, expectedSHA256: String, policy: MountPolicy, entry: String,
+                              driverFolder: URL, driver: [String: String]) throws -> String {
+        guard policy.uid == getuid(), policy.uid != 0 else { throw PermissionConfiguration.GenerationError.unsupportedUsername }
+        var programs = [("umtHelper", helper, expectedSHA256)]
+        let driverHashes = driver.isEmpty ? NTFSInstallation.preparedDigests : driver
+        let driverChecks = try NTFSDriver.files.map { name in
+            guard let hash = driverHashes[name] else { throw MountPoint.Invalid(message: "NTFS 驱动文件不完整") }
+            if !driver.isEmpty {
+                programs.append((name, driverFolder.appendingPathComponent(name), hash))
+            }
+            return """
+            exists "$1/\(name)" || fail 'NTFS 驱动文件不完整，已停止更新授权'
+            file "$1/\(name)" 755
+            digest "$1/\(name)" '\(hash)' 'NTFS 驱动校验失败，已停止更新授权'
+            """
+        }.joined(separator: "\n")
+        // With no supported Homebrew source, keep only a complete, known copy from
+        // the current user's root-owned helper directory. Never mix two versions.
+        let prepareDriver = driver.isEmpty ? """
+        if [ "$kind" = current ] && /usr/bin/plutil -type ntfsInstalled "$sourceDir/mounts.json" >/dev/null 2>&1; then
+            installed=$(/usr/bin/plutil -extract ntfsInstalled raw -expect bool -o - "$sourceDir/mounts.json") ||
+                fail '已有 NTFS 驱动安装标记无效，已停止更新授权'
+            if [ "$installed" = true ]; then hasDriver=1; fi
+        fi
+        if [ "$hasDriver" = 1 ]; then
+            verify_driver "$sourceDir"
+            for name in \(NTFSDriver.files.joined(separator: " ")); do
+                /bin/cat "$sourceDir/$name" > "$new/$name"
+                /usr/sbin/chown root:wheel "$new/$name"
+                /bin/chmod 755 "$new/$name"
+            done
+        fi
+        """ : "hasDriver=1"
+        let copies = try programs.map { name, source, hash in
+            let size = try checkedSize(of: source, expectedSHA256: hash)
+            return """
+            /usr/bin/sudo -n -u '#\(policy.uid)' -- /bin/sh -c '
+                [ ! -L "$1" ] && [ -f "$1" ] && exec /usr/bin/head -c "$2" "$1"
+            ' sh \(quote(source.path)) \(size + 1) > "$new/\(name)"
+            /usr/sbin/chown root:wheel "$new/\(name)"
+            /bin/chmod 755 "$new/\(name)"
+            """
+        }.joined(separator: "\n")
         let json = try JSONEncoder().encode(policy)
+        // Only the privileged script knows whether a previous installation will
+        // be retained. Pin both endings without sending the entire policy twice.
+        let body = Data(json.dropLast())
+        let driverEnd = #","ntfsInstalled":true}"#
         return """
         digest() {
-            [ "$(/usr/bin/shasum -a 256 < "$1")" = "$2  -" ] || fail '助手或挂载配置在授权过程中已变化'
+            [ "$(/usr/bin/shasum -a 256 < "$1")" = "$2  -" ] || fail "${3:-助手或挂载配置在授权过程中已变化}"
+        }
+        verify_driver() {
+            \(driverChecks)
         }
         verify_install() {
             helper_directory "$1"
             file "$1/umtHelper" 755
+            digest "$1/umtHelper" '\(expectedSHA256)'
+            if [ "$hasDriver" = 1 ]; then verify_driver "$1"; fi
             file "$1/mounts.json" 600
             file "$2" 440
-            digest "$1/umtHelper" '\(expectedSHA256)'
-            digest "$1/mounts.json" '\(digest(json))'
+            digest "$1/mounts.json" "$policyDigest"
             digest "$2" '\(digest(Data(entry.utf8)))'
             /usr/sbin/visudo -cf "$2" >/dev/null
         }
         new="$work/new"
         /bin/mkdir "$new"
         # Read the user-controlled source only as the invoking user, with bounded output.
-        /usr/bin/sudo -n -u '#\(policy.uid)' -- /bin/sh -c '
-            [ ! -L "$1" ] && [ -f "$1" ] && exec /usr/bin/head -c "$2" "$1"
-        ' sh \(quote(helper.path)) \(bytes.count + 1) > "$new/umtHelper"
-        /usr/bin/printf '%s' '\(json.base64EncodedString())' | /usr/bin/base64 -D > "$new/mounts.json"
+        \(copies)
+        \(prepareDriver)
+        if [ "$hasDriver" = 1 ]; then
+            policyEnd='\(driverEnd)'
+            policyDigest='\(digest(body + Data(driverEnd.utf8)))'
+        else
+            policyEnd='}'
+            policyDigest='\(digest(json))'
+        fi
+        /usr/bin/printf '%s' '\(body.base64EncodedString())' | /usr/bin/base64 -D > "$new/mounts.json"
+        /usr/bin/printf '%s' "$policyEnd" >> "$new/mounts.json"
         /usr/bin/printf '%s\\n' \(quote(String(entry.dropLast()))) > "$lock/new"
-        /usr/sbin/chown root:wheel "$new" "$new/umtHelper" "$new/mounts.json" "$lock/new"
-        /bin/chmod 755 "$new" "$new/umtHelper"
+        /usr/sbin/chown root:wheel "$new" "$new/mounts.json" "$lock/new"
+        /bin/chmod 755 "$new"
         /bin/chmod 600 "$new/mounts.json"
         /bin/chmod 440 "$lock/new"
         verify_install "$new" "$lock/new"

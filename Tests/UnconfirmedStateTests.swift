@@ -63,7 +63,7 @@ struct UnconfirmedStateTests {
             result.fileSystemType = "NTFS"
             result.usage = phase == 2 ? nil : "1 GB / 2 GB"
             result.isMounted = phase != 2
-            result.currentMount = phase == 2 ? "" : "/Volumes/Actual"
+            result.currentMount = phase == 2 ? "" : directory.path + "/Actual"
             return result
         }, executeOperation: { _, _ in fatalError("unconfirmed history cannot authorize a command") })
         refresh(recovering)

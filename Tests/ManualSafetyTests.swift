@@ -14,7 +14,8 @@ private final class Fixture {
     let root = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(UUID().uuidString)
     var config: URL { root.appendingPathComponent("volumes.conf") }
     var target: URL { root.appendingPathComponent("target") }
-    var current: String? = "/Volumes/Original"
+    var originalPath: String { root.path + "/Original" }
+    var current: String?
     var device = "disk90s1"
     var format = "exfat"
     var requests = [[String]]()
@@ -22,9 +23,12 @@ private final class Fixture {
     var duringAuthorization: ((String) -> CommandResult)?
     var afterCommand: (() -> Void)?
     var duringQuery: (() -> Void)?
+    var queryTimeout = false
+    var helperReply: CommandResult?
 
     init() throws {
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false)
+        current = originalPath
         try save(target)
     }
 
@@ -38,6 +42,7 @@ private final class Fixture {
         let manager = DiskManager(configURL: config, executeCommand: { [self] executable, args, timeout in
             if executable == Constants.diskUtilPath {
                 duringQuery?()
+                if queryTimeout { return CommandResult(outcome: .timedOut) }
                 var info: [String: Any] = ["DeviceIdentifier": device, "VolumeUUID": uuid,
                                           "Internal": false, "FilesystemType": format]
                 info["MountPoint"] = current
@@ -62,6 +67,7 @@ private final class Fixture {
                 return duringAuthorization?(listing) ?? CommandResult(outcome: .exited(0), stdout: Data(listing.utf8))
             }
             requests.append(args)
+            if let reply = helperReply { return reply }
             current = ["unmount", "remount-unmount"].contains(args[4]) ? nil : args.last
             afterCommand?()
             return CommandResult(outcome: .exited(0))
@@ -103,10 +109,42 @@ struct ManualSafetyTests {
             let result = f.perform(.remount, in: manager)
             let diagnostic = problem == "configuration changed" ? "刷新" : "授权"
             precondition(!result.success && result.message.contains(diagnostic) && f.authorizationChecks == 1 &&
-                         f.requests.isEmpty && f.current == "/Volumes/Original",
+                         f.requests.isEmpty && f.current == f.originalPath,
                          "remount must leave the source mounted after a failed preflight: " + problem)
         }
         print("PASS: manual remount checks mount authorization and rechecks configuration before unmounting")
+
+        let stalled = try Fixture()
+        let stalledWindow = stalled.window()
+        var attempts = 0
+        stalled.duringQuery = { attempts += 1 }
+        stalled.queryTimeout = true
+        let timeout = stalled.perform(.remount, in: stalledWindow)
+        precondition(attempts == 1 && stalled.requests.isEmpty && stalled.authorizationChecks == 0)
+        precondition(!timeout.success && stalledWindow.disks[0].isTimeout && !stalledWindow.disks[0].canUnmount)
+        print("PASS: a manual preflight timeout stops before authorization, unmount or any extra query")
+
+        for batch in [false, true] {
+            let f = try Fixture()
+            let manager = f.window()
+            var queries = 0
+            f.duringQuery = { queries += 1 }
+            f.helperReply = CommandResult(outcome: .exited(123), stderr: Data("sudo: warning\nUMT_VOLUME_QUERY_TIMED_OUT\n".utf8))
+            if batch {
+                var summary: BatchOperationResult?
+                manager.performBatch(operation: .remount) { summary = $0 }
+                waitUntil { summary != nil }
+                precondition(summary?.items.first?.status == .failed)
+            } else {
+                precondition(!f.perform(.remount, in: manager).success)
+            }
+            precondition(f.requests.count == 1 && queries == 1 && manager.disks[0].isTimeout &&
+                !manager.disks[0].canUnmount, "helper query timeout must survive sudo without an immediate requery")
+            manager.loadConfig()
+            waitUntil { !manager.isLoading }
+            precondition(manager.disks[0].canUnmount && queries == 2)
+        }
+        print("PASS: a helper query timeout stops manual and batch verification until a new refresh")
 
         for change in ["delete", "edit", "unreadable"] {
             let f = try Fixture()
@@ -156,12 +194,12 @@ struct ManualSafetyTests {
                 case "device": f.device = "disk91s2"
                 case "format": f.format = "apfs"
                 case "config": try! f.save(f.root.appendingPathComponent("new"))
-                default: f.current = "/Volumes/Reattached"
+                default: f.current = f.root.path + "/Reattached"
                 }
             }
             let result = f.perform(.remount, in: manager)
             precondition(!result.success && result.message.contains("卸载成功") &&
-                         f.requests == [["-n", "-k", "--", MountPolicy.executable, "remount-unmount", f.uuid, "disk90s1", "exFAT", f.target.path, "/Volumes/Original"]],
+                         f.requests == [["-n", "-k", "--", MountPolicy.executable, "remount-unmount", f.uuid, "disk90s1", "exFAT", f.target.path, f.originalPath]],
                          "do not mount a replacement device or use a changed configuration after unmount")
         }
         let switched = try Fixture()
@@ -173,12 +211,12 @@ struct ManualSafetyTests {
                      "a different device cannot verify the original command")
         print("PASS: remount and verification pin device, volume UUID and format")
 
-        for problem in ["nonempty", "home", "redirect", "target", "unsupported"] {
+        for problem in ["nonempty", "home", "redirect", "target", "changed format"] {
             let f = try Fixture()
             if problem == "home" { try f.save(FileManager.default.homeDirectoryForCurrentUser) }
             if problem == "target" { f.current = f.target.path }
-            if problem == "unsupported" { f.format = "ntfs" }
             let manager = f.window()
+            if problem == "changed format" { f.format = "ntfs" }
             if problem == "nonempty" {
                 try FileManager.default.createDirectory(at: f.target, withIntermediateDirectories: false)
                 try Data([1]).write(to: f.target.appendingPathComponent("keep"))
@@ -197,7 +235,7 @@ struct ManualSafetyTests {
         let stale = try Fixture()
         stale.current = nil
         let batch = stale.window()
-        stale.current = "/Volumes/Already"
+        stale.current = stale.root.path + "/Already"
         var summary: BatchOperationResult?
         batch.performBatch(operation: .mount) { summary = $0 }
         waitUntil { summary != nil }

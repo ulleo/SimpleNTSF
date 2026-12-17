@@ -16,6 +16,7 @@ struct SettingsView: View {
     let authorizationFailures: [String: String]
     @EnvironmentObject private var manager: DiskManager
     @State private var proposal: MountPolicy?
+    @State private var includeNTFS = false
     @State private var confirmRevocation = false
     private var busy: Bool {
         permissions.isConfiguring || manager.isBatchOperating || !manager.operatingUUIDs.isEmpty
@@ -52,7 +53,10 @@ struct SettingsView: View {
                         VStack(alignment: .trailing, spacing: 7) {
                             Button("核对授权…") {
                                 settingsError = nil
-                                do { proposal = try manager.permissionPolicy() }
+                                do {
+                                    includeNTFS = NTFSInstallation.supported
+                                    proposal = try manager.permissionPolicy()
+                                }
                                 catch { settingsError = error.localizedDescription }
                             }
                             .disabled(manager.isLoading)
@@ -74,7 +78,8 @@ struct SettingsView: View {
                         Button("隐私设置 ↗") { openSettings("com.apple.preference.security?Privacy_FilesAndFolders") }
                     }
                     Divider()
-                    row("shippingbox.fill", "驱动兼容性", "支持系统的 HFS+、APFS、exFAT 和 FAT32 挂载程序。NTFS 可查看和普通卸载，不会以管理员身份运行第三方驱动。") {
+                    row("shippingbox.fill", "NTFS 读写", "请先安装 macFUSE，再通过 Homebrew 安装兼容的 ntfs-3g-mac，然后核对授权。其他格式使用系统挂载程序。",
+                        state: FileManager.default.isExecutableFile(atPath: NTFSDriver.executable) ? "已安装副本" : "待配置") {
                         EmptyView()
                     }
                 }
@@ -138,7 +143,10 @@ struct SettingsView: View {
             }
             .background(Color.secondary.opacity(0.07), in: RoundedRectangle(cornerRadius: 10))
             .frame(height: 174)
-            Text("只授权系统挂载程序。新增卷或改路径后须重新批准。删除配置后须更新或撤销授权，旧授权才会失效。")
+            Text(includeNTFS
+                ? "本次将安装已核验的 mount_ntfs 和依赖文件。之后更新 Homebrew 不会自动替换这套文件。"
+                : "未找到兼容的 Homebrew 驱动。若 umt 已安装 NTFS 驱动，将校验后保留，校验失败会停止本次授权更新。若未安装，本次只授权系统挂载程序。")
+            Text("新增卷或改路径后须重新批准。删除配置后须更新或撤销授权，旧授权才会失效。")
                 .foregroundColor(.secondary)
             HStack {
                 Spacer()
@@ -149,7 +157,7 @@ struct SettingsView: View {
                         settingsError = "配置已变化，请刷新后重新核对授权。"
                         return
                     }
-                    permissions.configure(policy: policy)
+                    permissions.configure(policy: policy, includeNTFS: includeNTFS)
                 }
                 .disabled(busy)
                 .buttonStyle(.borderedProminent)

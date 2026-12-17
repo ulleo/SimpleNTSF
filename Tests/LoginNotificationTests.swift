@@ -176,14 +176,15 @@ struct LoginNotificationTests {
         let later = Login()
         precondition(later.task.setEnabled(true).isOn)
         let original = later.root.path + "/A"
+        let moved = later.root.path + "/Moved"
         try later.configure(["\(a):\(original)", "\(b):\(later.root.path)/B"])
         later.onScan = { [unowned later] in
-            if later.commands == ["disk20s1"] { later.mounted["disk20s1"] = "/Volumes/Moved" }
+            if later.commands == ["disk20s1"] { later.mounted["disk20s1"] = moved }
         }
         await later.start("state changed")
         precondition(later.notifications.messages.count == 1)
         let summary = later.notifications.messages[0]
-        precondition([a, original, "后续查询", "/Volumes/Moved"].allSatisfy(summary.contains)
+        precondition([a, original, "后续查询", moved].allSatisfy(summary.contains)
                      && !summary.contains(b), "a later observation cannot erase the verified operation")
         print("PASS: later changes include the prior successful verification and the new observation")
 

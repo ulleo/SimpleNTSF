@@ -23,6 +23,7 @@ private final class Login {
     var timeoutOnRetry = false
     var afterSleep: () -> Void = {}
     var requested: [(time: TimeInterval, device: String)] = []
+    var resolved: [String] = []
     var list = plist(["AllDisks": ["disk99s1"]])
     var apfsList = plist(["Containers": []])
     var details: [String: CommandResult] = [
@@ -58,7 +59,11 @@ private final class Login {
         return LoginVolumeDiscovery(configURL: config, query: query, now: { self.time }, sleep: {
             self.time += $0
             self.afterSleep()
-        }, isCancelled: { self.cancelled }).run()
+        }, isCancelled: { self.cancelled }, normalize: { path, strict, check in
+            expect(!self.requested.isEmpty, "configuration text must not resolve targets before discovery")
+            self.resolved.append(path)
+            return try MountPoint.normalize(path, requireExistingLinks: strict, beforeAccess: check)
+        }).run()
     }
 }
 
@@ -70,7 +75,8 @@ struct LoginVolumeDiscoveryTests {
     static func main() throws {
         let login = try Login()
         let result = login.run()
-        expect(login.requested.first?.time == 5 && result.candidates.map(\.device) == ["disk99s1"],
+        expect(login.requested.first?.time == 5 && result.candidates.map(\.device) == ["disk99s1"] &&
+               login.resolved == ["~/Mounted/A"],
                "the first scan must start five seconds after login and identify the configured external volume")
         print("PASS: login waits five seconds and only queries diskutil")
 
@@ -135,6 +141,37 @@ struct LoginVolumeDiscoveryTests {
                "readiness checks must stay with the original slow device without admitting later attachments")
         print("PASS: only original slow devices are rechecked")
 
+        let interrupted = try Login("\(a):~/A\n\(b):~/B")
+        interrupted.list = plist(["AllDisksAndPartitions": [
+            ["DeviceIdentifier": "disk99s1", "VolumeUUID": a], ["DeviceIdentifier": "disk2s1", "VolumeUUID": b]
+        ]])
+        let recovered = interrupted.details["disk99s1"]
+        interrupted.details["disk99s1"] = CommandResult(outcome: .timedOut)
+        interrupted.details["disk2s1"] = plist(["DeviceIdentifier": "disk2s1", "VolumeUUID": b, "Internal": false])
+        interrupted.afterSleep = { [unowned interrupted] in
+            guard interrupted.time > 5 else { return }
+            interrupted.details["disk99s1"] = recovered
+            interrupted.details["disk2s1"] = plist(["DeviceIdentifier": "disk2s1", "VolumeUUID": b,
+                                                   "Internal": false, "FilesystemType": "exfat"])
+        }
+        let partial = interrupted.run()
+        expect(interrupted.requested.map(\.device) == ["list", "disk99s1", "disk2s1", "disk2s1"] &&
+               interrupted.resolved == ["~/B"] &&
+               partial.candidates.map(\.uuid) == [b] && partial.skipped.isEmpty && partial.issues.map(\.uuid) == [a] &&
+               partial.issues[0].queryIssue?.failure == .timedOut && partial.issues[0].message.contains("卷状态未确认"),
+               "a timeout must stop queries to that device while an unrelated volume becomes ready")
+        print("PASS: only the device with a timed-out query stops readiness checks")
+
+        let unmatched = try Login("\(a):~/A\n\(b):~/B")
+        unmatched.list = plist(["AllDisks": ["disk99s1", "disk2s1"]])
+        unmatched.details["disk99s1"] = CommandResult(outcome: .timedOut)
+        unmatched.details["disk2s1"] = interrupted.details["disk2s1"]
+        let unknownTimeout = unmatched.run()
+        expect(unmatched.resolved == ["~/B"] && unknownTimeout.candidates.map(\.uuid) == [b] &&
+               unknownTimeout.issues.map(\.uuid) == [a] && unknownTimeout.issues.first?.queryIssue?.failure == .timedOut,
+               "without a listed UUID a timed-out device may own any unmatched target")
+        print("PASS: only positively identified targets are resolved after an unidentified timeout")
+
         for (output, diagnosis) in [
             (plist(["DeviceIdentifier": "disk99s1", "VolumeUUID": a, "Internal": false]), "文件系统"),
             (CommandResult(outcome: .timedOut), "超时"),
@@ -146,7 +183,7 @@ struct LoginVolumeDiscoveryTests {
             let failure = stalled.run()
             expect(failure.skipped.isEmpty && failure.candidates.isEmpty && failure.issues.map(\.uuid) == [a] &&
                    failure.issues[0].message.contains("卷状态未确认") && failure.issues[0].message.contains(diagnosis) &&
-                   stalled.time > 5 && stalled.time <= 8,
+                   (output.outcome == .timedOut ? stalled.time == 5 : stalled.time > 5 && stalled.time <= 8),
                    "an unresolved discovered device is not offline: \(diagnosis)")
         }
         print("PASS: bounded readiness checks preserve specific diagnostics for incomplete and failed details")
@@ -297,6 +334,25 @@ struct LoginVolumeDiscoveryTests {
 
         let alias = root.appendingPathComponent("alias")
         try fm.createSymbolicLink(atPath: alias.path, withDestinationPath: ".")
+        let delayed = try Login("\(b):\(alias.path)/shared/child\n\(a):\(root.path)/other/../shared")
+        delayed.list = interrupted.list
+        delayed.details = unmatched.details
+        let overlap = delayed.run().checkedForLogin()
+        expect(delayed.resolved == [alias.path + "/shared/child"] && overlap.candidates.isEmpty &&
+               overlap.issues.contains { $0.uuid == b && $0.message.contains("目标挂载点冲突") },
+               "a symlink into a timed-out target must be blocked even when the other target appears first")
+        let stale = try Login("\(a):\(root.path)/new\n\(b):\(alias.path)/shared")
+        stale.list = interrupted.list
+        stale.details["disk99s1"] = plist(["DeviceIdentifier": "disk99s1", "VolumeUUID": a, "Internal": false,
+                                          "MountPoint": root.path + "/shared"])
+        stale.details["disk2s1"] = interrupted.details["disk2s1"]
+        stale.timeoutOnRetry = true
+        let retained = stale.run().checkedForLogin()
+        expect(stale.resolved == [alias.path + "/shared"] && retained.candidates.isEmpty &&
+               retained.mounts["disk99s1"] == nil &&
+               retained.issues.contains { $0.uuid == b && $0.message.contains("目标挂载点冲突") },
+               "a stale mount must block a shared target without being resolved again after a retry timeout")
+        print("PASS: shared targets and earlier mount evidence remain protected without resolving a stalled path")
         let c = "CBCDEF12-1234-1234-1234-123456789ABC"
         let shared = try Login("""
             \(a):\(root.path)/shared/child
@@ -306,7 +362,7 @@ struct LoginVolumeDiscoveryTests {
             """)
         shared.list = cloned.list
         shared.details["disk2s1"] = plist(["DeviceIdentifier": "disk2s1", "VolumeUUID": b,
-                                          "Internal": false, "FilesystemType": "ntfs", "MountPoint": "/Volumes/Old"])
+                                          "Internal": false, "FilesystemType": "ntfs", "MountPoint": root.path + "/Old"])
         shared.details["disk3s1"] = plist(["DeviceIdentifier": "disk3s1", "VolumeUUID": c,
                                           "Internal": false, "FilesystemType": "ntfs"])
         let conflicts = shared.run().checkedForLogin()

@@ -26,11 +26,15 @@ struct LoginMountReport {
     mutating func observe(_ inventory: LoginInventory) {
         for result in operations {
             let prior = result.actual
-            guard prior.isStateConfirmed, inventory.configuredPathByUUID[prior.uuid] != nil else { continue }
+            // A timed-out volume deliberately has no resolved target in this inventory.
+            guard prior.isStateConfirmed, inventory.configuredPathByUUID[prior.uuid] != nil ||
+                inventory.issues.contains(where: { $0.uuid == prior.uuid && $0.queryIssue?.failure == .timedOut })
+            else { continue }
             let message: String
             if inventory.devicesByUUID[prior.uuid] == [prior.device],
-               let current = inventory.candidates.first(where: { $0.uuid == prior.uuid }) {
-                guard prior.isMounted != current.isMounted ||
+               let current = inventory.candidates.first(where: { $0.uuid == prior.uuid }),
+               current.hasSameIdentity(as: prior) {
+                guard prior.isMounted != current.isMounted || prior.isVolumeWritable != current.isVolumeWritable ||
                     (prior.isMounted && !LoginMountPoint.equivalent(prior.currentMount, current.currentMount)) else { continue }
                 message = "后续查询发现状态变化：" + current.loginStatus
             } else {
@@ -64,6 +68,7 @@ struct LoginMountReport {
 private extension DiskInfo {
     var loginStatus: String {
         if let reason = queryFailureMessage { return "卷状态未确认：" + reason }
+        if let failure = ntfsWriteFailure { return "\(failure)（\(currentMount)）" }
         return isMounted ? "已挂载至 " + currentMount : "未挂载"
     }
 }
@@ -93,6 +98,10 @@ extension LoginRun {
                     var fresh = checked
                     if disk.canUnmount {
                         let check = MountAccess.request(.check, disk: disk, execute: execute)
+                        if check.outcome == .volumeQueryTimedOut {
+                            report.issues.append(LoginIssue(uuid: uuid, message: "预检时卷状态未确认：" + check.message))
+                            return
+                        }
                         guard check.success, check.stdout.isEmpty, check.stderr.isEmpty else {
                             let denied = check.processExited && check.outputComplete &&
                                 PermissionConfiguration.isAuthorizationDenied(check)
@@ -157,8 +166,8 @@ private extension LoginVolumeDiscovery {
             }
             return nil
         }
-        guard disk.device == candidate.device else {
-            report.issues.append(LoginIssue(uuid: uuid, message: "设备标识已改变，原卷状态未确认"))
+        guard disk.hasSameIdentity(as: candidate) else {
+            report.issues.append(LoginIssue(uuid: uuid, message: "设备标识或文件系统已改变，原卷状态未确认"))
             return nil
         }
         guard let mountExecutable = disk.fileSystemType.flatMap(VolumeFileSystem.init(name:))?.mountExecutable else {
@@ -167,7 +176,8 @@ private extension LoginVolumeDiscovery {
             return nil
         }
         guard isExecutable(mountExecutable) else {
-            report.issues.append(LoginIssue(uuid: uuid, message: "挂载程序不可用；" + disk.loginStatus))
+            let reason = mountExecutable == NTFSDriver.executable ? NTFSDriver.missing : "挂载程序不可用"
+            report.issues.append(LoginIssue(uuid: uuid, message: reason + "；" + disk.loginStatus))
             return nil
         }
         return (disk, mountExecutable, fresh)
@@ -180,9 +190,14 @@ private extension LoginVolumeDiscovery {
         if disk.canUnmount {
             let unmount = MountAccess.request(.remountUnmount, disk: disk, execute: execute)
             unmountOutcome = unmount.outcome
-            func stopped(_ reason: String) -> LoginVolumeResult {
-                var actual = readState(of: disk)
-                if !unmount.processExited { actual.markCommandStillRunning() }
+            func stopped(_ reason: String, recheckTimedOut: Bool = false) -> LoginVolumeResult {
+                var actual = disk
+                if recheckTimedOut {
+                    actual.isTimeout = true
+                    actual.queryState = .unconfirmed(reason: VolumeQueryFailure.timedOut.message)
+                } else {
+                    actual = readState(of: disk, after: unmount)
+                }
                 let prefix = unmount.success ? "卸载成功；未执行挂载：" : "卸载失败："
                 let result = VolumeOperationResult(operation: .remount, commandSucceeded: false,
                     commandMessage: prefix + reason, queryState: actual.queryState, commandOutcome: unmount.outcome,
@@ -195,6 +210,9 @@ private extension LoginVolumeDiscovery {
             finishing.isCancelled = { false }
             let inventory = finishing.inspect(rechecking: disk.device)
             report.observe(inventory)
+            if inventory.recheckTimedOut {
+                return stopped("无法核实原设备的卸载状态", recheckTimedOut: true)
+            }
             let fresh = inventory.checkedForLogin()
             if let issue = fresh.issues.first(where: { $0.uuid == disk.uuid || $0.uuid == nil }) {
                 return stopped(issue.message)
@@ -203,7 +221,7 @@ private extension LoginVolumeDiscovery {
             guard fresh.targets.contains(where: { $0.uuid == disk.uuid && $0.path.utf8.elementsEqual(disk.mountPoint.utf8) })
                 else { return stopped("挂载配置已变化或无法读取") }
             guard let current = fresh.candidates.first(where: { $0.uuid == disk.uuid }),
-                  current.device == disk.device, current.fileSystemType == disk.fileSystemType, current.canMount
+                  current.hasSameIdentity(as: disk), current.canMount
                 else { return stopped("无法确认原设备、文件系统及卸载状态") }
             guard isExecutable(mountExecutable) else { return stopped("挂载程序不可用") }
             do { try fresh.prepareTarget(for: current) }
@@ -213,17 +231,23 @@ private extension LoginVolumeDiscovery {
         return verifyMount(of: disk, command: command, unmountOutcome: unmountOutcome)
     }
 
-    func readState(of disk: DiskInfo, timeout: TimeInterval = 3) -> DiskInfo {
+    func readState(of disk: DiskInfo, after command: CommandResult, timeout: TimeInterval = 3) -> DiskInfo {
         var actual = disk
+        guard command.processExited else {
+            actual.markCommandStillRunning()
+            return actual
+        }
         do {
-            guard timeout > 0 else { throw VolumeQueryFailure.timedOut }
+            guard command.outcome != .volumeQueryTimedOut, timeout > 0 else { throw VolumeQueryFailure.timedOut }
             let detail = try query.details(identifier: disk.device, timeout: min(3, timeout))
             guard detail.device == disk.device, detail.uuid == disk.uuid, detail.fileSystemType == disk.fileSystemType else {
                 throw VolumeQueryFailure.malformed("设备标识、卷 UUID 或文件系统已改变")
             }
             actual.isMounted = detail.currentMount != nil
             actual.currentMount = detail.currentMount ?? ""
+            actual.isVolumeWritable = detail.isVolumeWritable
         } catch {
+            actual.isTimeout = (error as? VolumeQueryFailure) == .timedOut
             let reason = (error as? VolumeQueryFailure)?.message ?? error.localizedDescription
             actual.queryState = .unconfirmed(reason: reason)
         }
@@ -238,14 +262,28 @@ private extension LoginVolumeDiscovery {
         while true {
             let budget = deadline - now()
             if budget <= 0 && mismatch != nil { break }
-            actual = readState(of: disk, timeout: budget)
-            if !command.processExited { actual.markCommandStillRunning() }
+            let previous = actual
+            actual = readState(of: disk, after: command, timeout: budget)
             guard command.success, actual.isStateConfirmed else {
                 mismatch = nil
                 break
             }
-            mismatch = VolumeOperation.mount.verificationFailure(actual: actual,
-                targetMountPoint: disk.mountPoint, equivalent: LoginMountPoint.equivalent)
+            do {
+                let remaining = deadline - now()
+                guard remaining > 0 else { throw VolumeQueryFailure.timedOut }
+                try actual.observeMountLocation(previous: previous, timeout: remaining)
+                guard now() < deadline else { throw VolumeQueryFailure.timedOut }
+            } catch {
+                actual.isTimeout = true
+                actual.queryState = .unconfirmed(reason: VolumeQueryFailure.timedOut.message)
+                mismatch = nil
+                break
+            }
+            switch VolumeOperation.mount.verificationFailure(actual: actual, targetMountPoint: disk.mountPoint) {
+            case .writeAccess: mismatch = actual.loginStatus
+            case .mountState(let reason): mismatch = reason
+            case nil: mismatch = nil
+            }
             let remaining = deadline - now()
             guard mismatch != nil, remaining > 0 else { break }
             sleep(min(VolumeOperation.verificationInterval, remaining))

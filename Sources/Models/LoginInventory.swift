@@ -22,6 +22,7 @@ struct LoginInventory {
     var skipped: [String: Skip] = [:]
     var candidates: [DiskInfo] = []
     var issues: [LoginIssue] = []
+    var recheckTimedOut = false
     var devicesByUUID: [String: [String]] = [:]
     var mounts: [String: String] = [:]
     var configuredPathByUUID: [String: String] = [:]

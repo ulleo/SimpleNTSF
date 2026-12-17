@@ -1,3 +1,5 @@
+import CryptoKit
+import Darwin
 import Foundation
 
 @main
@@ -34,6 +36,19 @@ struct PermissionSetupTests {
         wait { result != nil }
         precondition(result == .configured && !setup.isConfiguring && setup.status == .configured)
         precondition(authorizationScript.contains("更改 umt 受限挂载授权"))
+
+        if ProcessInfo.processInfo.environment["UMT_TEST_LOCAL_DRIVER"] == "1", NTFSInstallation.supported {
+            var prepared = false
+            let local = PermissionSetup(helperSHA256: expectedSHA256, username: "alice", helper: helper,
+                execute: { executable, arguments, _ in
+                    precondition(executable == "/usr/bin/osascript")
+                    prepared = NTFSDriver.files.allSatisfy { arguments[2].contains("digest \"$1/" + $0 + "\"") }
+                    return CommandResult(outcome: .exited(0), stdout: Data(generated.utf8))
+                }, readStatus: { .missing })
+            local.configure(policy: policy, includeNTFS: true)
+            wait { !local.isConfiguring }
+            precondition(prepared && local.result == .configured, local.result?.message ?? "NTFS 授权准备未完成")
+        }
 
         let revoking = PermissionSetup(helperSHA256: expectedSHA256, username: "alice", execute: { _, arguments, _ in
             revoke = arguments[2]
@@ -120,8 +135,12 @@ struct PermissionSetupTests {
         let mock = """
         mock_read_as_user() { shift 4; "$@"; }
         mock_user() { echo '\(getuid())'; }
+        mock_remove_driver() {
+            case "$1" in */old/mount_ntfs) return 1 ;; *) /bin/rm -f "$1" ;; esac
+        }
         """
-        func run(_ script: String, succeeds: Bool = true) {
+        @discardableResult
+        func run(_ script: String, succeeds: Bool = true, cleanupIncomplete: Bool = false) -> CommandResult {
             let sandbox = script
                 .replacingOccurrences(of: "rule='/private/etc/sudoers.d/umt'", with: "rule='\(rule.path)'")
                 .replacingOccurrences(of: "dir='\(MountPolicy.directory)'", with: "dir='\(dir.path)'")
@@ -142,8 +161,10 @@ struct PermissionSetupTests {
             precondition(result.success == succeeds, "隔离脚本返回错误状态：" + result.message)
             if succeeds {
                 let output = String(decoding: result.stdout, as: UTF8.self)
-                precondition(output == (script == revoke ? "UMT_REVOKED\n" : generated))
+                let expected = script.contains(PermissionScript.revoked) ? "UMT_REVOKED\n" : generated
+                precondition(output == expected + (cleanupIncomplete ? "UMT_CLEANUP_INCOMPLETE\n" : ""))
             }
+            return result
         }
 
         func writeRule(_ contents: String, to file: URL) throws {
@@ -161,7 +182,10 @@ struct PermissionSetupTests {
 
         let currentFiles = [rule, installed, approved]
         let oldFiles = [oldRule, oldHelper, oldPolicy]
-        let failedPublish = install.replacingOccurrences(of: "\nverify_install \"$dir\" \"$rule\"", with: "\nexit 1")
+        func failingPublish(_ script: String) -> String {
+            script.replacingOccurrences(of: "\nverify_install \"$dir\" \"$rule\"", with: "\nexit 1")
+        }
+        let failedPublish = failingPublish(install)
         run(install)
         let files = try currentFiles.map { try Data(contentsOf: $0) }
         let expectedHelper = try Data(contentsOf: helper)
@@ -186,6 +210,129 @@ struct PermissionSetupTests {
         run(revoke, succeeds: false)
         try manager.setAttributes([.posixPermissions: 0o600], ofItemAtPath: approved.path)
         run(revoke)
+        precondition(!manager.fileExists(atPath: rule.path) && !manager.fileExists(atPath: dir.path))
+
+        let driverFolder = root.appendingPathComponent("Driver 'source'")
+        try manager.createDirectory(at: driverFolder, withIntermediateDirectories: false)
+        let driverFiles = NTFSDriver.files.map { dir.appendingPathComponent($0) }
+        var digests = [String: String]()
+        var update = install
+        for name in NTFSDriver.files {
+            let source = driverFolder.appendingPathComponent(name)
+            let bytes = Data("mock \(name)".utf8)
+            try bytes.write(to: source)
+            try manager.setAttributes([.posixPermissions: 0o755], ofItemAtPath: source.path)
+            let digest = SHA256.hash(data: bytes).map { String(format: "%02x", $0) }.joined()
+            digests[name] = digest
+            // Only the isolated update script accepts these mock files in place of the pinned build.
+            let pinned = NTFSInstallation.preparedDigests[name]!
+            precondition(update.contains(pinned))
+            update = update.replacingOccurrences(of: pinned, with: digest)
+        }
+        let withDriver = try PermissionScript.make(username: "alice", helper: helper, expectedSHA256: expectedSHA256,
+                                                   policy: previous, driverFolder: driverFolder, driver: digests)
+        run(install)
+        precondition(!driverFiles.contains { manager.fileExists(atPath: $0.path) })
+        let wrapper = driverFolder.appendingPathComponent("mount_ntfs")
+        let installedWrapper = dir.appendingPathComponent("mount_ntfs")
+        let originalWrapper = try Data(contentsOf: wrapper)
+        try Data("replaced".utf8).write(to: wrapper)
+        run(withDriver, succeeds: false)
+        precondition(!manager.fileExists(atPath: installedWrapper.path))
+        try originalWrapper.write(to: wrapper)
+        run(withDriver)
+        let sourceCopies = try NTFSDriver.files.map { try Data(contentsOf: driverFolder.appendingPathComponent($0)) }
+        let installedCopies = try driverFiles.map { try Data(contentsOf: $0) }
+        precondition(installedCopies == sourceCopies)
+
+        func rejectWithoutChanges(_ script: String) {
+            let paths = currentFiles + driverFiles
+            let before = paths.map { try? Data(contentsOf: $0) }
+            run(script, succeeds: false)
+            let after = paths.map { try? Data(contentsOf: $0) }
+            precondition(after == before, "更新失败须保留原授权、助手、挂载配置及现有 NTFS 文件")
+        }
+        for file in driverFiles { try manager.removeItem(at: file) }
+        rejectWithoutChanges(update)
+        let damagedMarker = try JSONSerialization.data(withJSONObject: ["uid": getuid(), "ntfsInstalled": "true"])
+        try damagedMarker.write(to: approved)
+        rejectWithoutChanges(update)
+        run(withDriver)
+        for file in driverFiles {
+            try Data("damaged".utf8).write(to: file)
+            try manager.setAttributes([.posixPermissions: 0o755], ofItemAtPath: file.path)
+            rejectWithoutChanges(update)
+            try manager.removeItem(at: file)
+            rejectWithoutChanges(update)
+            try manager.copyItem(at: driverFolder.appendingPathComponent(file.lastPathComponent), to: file)
+        }
+        try manager.removeItem(at: installedWrapper)
+        try manager.createSymbolicLink(at: installedWrapper, withDestinationURL: wrapper)
+        rejectWithoutChanges(update)
+        let link = try manager.destinationOfSymbolicLink(atPath: installedWrapper.path)
+        precondition(link == wrapper.path)
+        run(withDriver)
+        let sourceAfterReplacement = try Data(contentsOf: wrapper)
+        let replacement = try manager.attributesOfItem(atPath: installedWrapper.path)
+        precondition(sourceAfterReplacement == originalWrapper && replacement[.type] as? FileAttributeType == .typeRegular)
+
+        try manager.removeItem(at: installedWrapper)
+        try manager.createDirectory(at: installedWrapper, withIntermediateDirectories: false)
+        run(withDriver, succeeds: false)
+        run(revoke, succeeds: false)
+        try manager.removeItem(at: installedWrapper)
+        precondition(mkfifo(installedWrapper.path, 0o600) == 0)
+        run(withDriver, succeeds: false)
+        run(revoke, succeeds: false)
+        try manager.removeItem(at: installedWrapper)
+        run(withDriver)
+
+        try manager.setAttributes([.posixPermissions: 0o777], ofItemAtPath: installedWrapper.path)
+        rejectWithoutChanges(update)
+        try manager.removeItem(at: driverFiles[1])
+        try manager.createSymbolicLink(at: driverFiles[1], withDestinationURL: wrapper)
+        run(revoke)
+        let sourceAfterRevocation = try Data(contentsOf: wrapper)
+        precondition(sourceAfterRevocation == originalWrapper && !manager.fileExists(atPath: dir.path))
+        run(withDriver)
+        // An older policy lacks the marker. Discover the files, then record it on renewal.
+        try oldPolicyData.write(to: approved)
+        rejectWithoutChanges(failingPublish(update))
+        run(update)
+        let updated = try (currentFiles + driverFiles).map { try Data(contentsOf: $0) }
+        let updatedPolicy = try JSONDecoder().decode(MountPolicy.self, from: updated[2])
+        let record = try JSONSerialization.jsonObject(with: updated[2]) as? [String: Any]
+        precondition(updated.prefix(2) == files.prefix(2) && updatedPolicy == policy && record?["ntfsInstalled"] as? Bool == true &&
+                     Array(updated.dropFirst(3)) == installedCopies, "仅更新挂载配置时须保留完整的 NTFS 文件")
+
+        try Data("previous version".utf8).write(to: installedWrapper)
+        rejectWithoutChanges(update)
+        run(withDriver)
+        let replacedCopies = try driverFiles.map { try Data(contentsOf: $0) }
+        precondition(replacedCopies == sourceCopies, "显式安装应使用重新校验的 NTFS 文件替换旧版")
+        func remainingWork() throws -> URL {
+            let work = try manager.contentsOfDirectory(at: tools, includingPropertiesForKeys: nil)
+                .filter { $0.lastPathComponent.hasPrefix(".umt.") }
+            precondition(work.count == 1)
+            return work[0]
+        }
+        for script in [update, revoke] {
+            let failingCleanup = script.replacingOccurrences(of: #"/bin/rm -f "$item/$name""#, with: #"mock_remove_driver "$item/$name""#)
+            let command = run(failingCleanup, cleanupIncomplete: true)
+            let work = try remainingWork()
+            let leftovers = try manager.contentsOfDirectory(atPath: work.appendingPathComponent("old").path)
+            precondition(leftovers == ["mount_ntfs"], "应继续清理其他驱动文件")
+            for name in [".umt.lock", ".simplentfs.lock"] {
+                precondition(!manager.fileExists(atPath: rules.appendingPathComponent(name).path))
+            }
+            try manager.removeItem(at: work)
+            let setup = PermissionSetup(helperSHA256: expectedSHA256, username: "alice", helper: helper,
+                execute: { _, _, _ in command }, readStatus: { .unreadable })
+            if script == revoke { setup.revoke() } else { setup.configure(policy: policy) }
+            wait { !setup.isConfiguring }
+            precondition(setup.status == (script == revoke ? .missing : .configured))
+            precondition(setup.result == .cleanupIncomplete(revoked: script == revoke))
+        }
         precondition(!manager.fileExists(atPath: rule.path) && !manager.fileExists(atPath: dir.path))
 
         try createOldGrant()
@@ -266,6 +413,18 @@ struct PermissionSetupTests {
         try manager.createSymbolicLink(at: oldRule, withDestinationURL: helper)
         run(install, succeeds: false)
         run(revoke, succeeds: false)
+        try manager.removeItem(at: oldRule)
+
+        run(withDriver)
+        let beforeRollback = try (currentFiles + driverFiles).map { try Data(contentsOf: $0) }
+        let brokenRollback = failingPublish(update).replacingOccurrences(
+            of: #"/bin/mv "$work/old" "$sourceDir""#, with: "/usr/bin/false")
+        let failed = run(brokenRollback, succeeds: false)
+        let backup = try remainingWork().appendingPathComponent("old")
+        let backupFiles = [rules.appendingPathComponent(".umt.lock/old")] +
+            ([installed, approved] + driverFiles).map { backup.appendingPathComponent($0.lastPathComponent) }
+        let preserved = try backupFiles.map { try Data(contentsOf: $0) }
+        precondition(preserved == beforeRollback && failed.message.contains("恢复未完成"), "恢复失败须保留原授权备份并提示管理员")
     }
 
     static func wait(_ condition: () -> Bool) {

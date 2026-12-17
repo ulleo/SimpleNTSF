@@ -10,6 +10,7 @@ struct ContentView: View {
     @State private var newUUID = ""
     @State private var newMountPoint = ""
     @State private var notice: OperationNotice?
+    @State private var pendingNoticeID: UUID?
     @State private var loginNotice: LoginNotice?
     @State private var editingDisk: DiskInfo?
     @State private var deletingDisk: DiskInfo?
@@ -86,7 +87,7 @@ struct ContentView: View {
             Button("取消", role: .cancel) {}
             Button("移除配置", role: .destructive) {
                 if !manager.deleteDisk(uuid: disk.uuid) {
-                    notice = OperationNotice(message: "移除挂载配置失败，请刷新后重试", isError: true)
+                    showNotice("移除挂载配置失败，请刷新后重试", isError: true)
                 }
             }
         } message: { disk in
@@ -277,18 +278,34 @@ struct ContentView: View {
         login.refresh()
     }
 
+    private func showNotice(_ message: String, isError: Bool) {
+        pendingNoticeID = nil
+        notice = OperationNotice(message: message, isError: isError)
+    }
+
     private func operate(_ disk: DiskInfo, operation: VolumeOperation) {
         guard !manager.isBatchOperating else { return }
         manager.performOperation(uuid: disk.uuid, operation: operation) { result in
-            notice = OperationNotice(message: disk.displayName + "：" + result.message, isError: !result.success)
+            func present(_ outcome: VolumeOperationResult) {
+                showNotice(disk.displayName + "：" + outcome.message, isError: !outcome.success)
+            }
+            guard result.success && manager.isLoading else { return present(result) }
+            // Join the existing refresh. Only announce success once the details agree.
+            let request = UUID()
+            pendingNoticeID = request
+            manager.loadConfig {
+                guard pendingNoticeID == request, let latest = manager.operationResults[disk.uuid],
+                      latest.operation == operation else { return }
+                present(latest)
+            }
         }
     }
 
     private func runBatch(operation: VolumeOperation) {
         manager.performBatch(operation: operation, onBusy: { message in
-            notice = OperationNotice(message: message, isError: true)
+            showNotice(message, isError: true)
         }) { result in
-            notice = OperationNotice(message: result.message, isError: result.hasFailures)
+            showNotice(result.message, isError: result.hasFailures)
         }
     }
 }

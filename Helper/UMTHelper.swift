@@ -16,7 +16,9 @@ enum UMTHelper {
         }
         let result = RestrictedOperation.perform(arguments: Array(CommandLine.arguments.dropFirst()),
                                                  policy: policy, execute: execute)
-        guard result.success else { fail(result.operationFailureMessage) }
+        guard result.success else {
+            fail(MountAccess.helperFailureMessage(result), status: MountAccess.helperFailureStatus(result))
+        }
     }
 
     private static func loadPolicy() -> MountPolicy? {
@@ -42,16 +44,21 @@ enum UMTHelper {
         guard VolumeFileSystem.allCases.contains(where: { $0.mountExecutable == program }) else {
             fail("挂载程序不受支持")
         }
-        // Keep the exact directory pinned by fchdir. Do not resolve its pathname again.
+        // macFUSE needs to launch its setuid mount tool. A sandbox-exec profile
+        // prevents that even with allow-default. Only launch the checked copy.
+        launch(program, arguments, program == NTFSDriver.executable ? NTFSDriver.environment : environment)
+    }
+
+    private static func launch(_ program: String, _ arguments: [String], _ environment: [String: String]) -> Never {
         let argv = ([program] + arguments).map { strdup($0) } + [nil]
         let envp = environment.map { strdup($0.key + "=" + $0.value) } + [nil]
         guard !argv.dropLast().contains(nil), !envp.dropLast().contains(nil) else { fail("无法准备挂载参数") }
         execve(program, argv, envp)
-        fail("无法启动系统挂载程序")
+        fail("无法启动挂载程序")
     }
 
-    private static func fail(_ reason: String) -> Never {
+    private static func fail(_ reason: String, status: Int32 = 1) -> Never {
         FileHandle.standardError.write(Data((reason + "\n").utf8))
-        exit(1)
+        exit(status)
     }
 }

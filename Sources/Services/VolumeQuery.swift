@@ -14,10 +14,10 @@ enum VolumeFileSystem: String, CaseIterable {
         default: return nil
         }
     }
-    // Only the Apple-supplied system drivers are eligible for privileged mounts.
-    var mountExecutable: String? {
+    // Never resolve a privileged mount command via PATH or a Homebrew symlink.
+    var mountExecutable: String {
         switch self {
-        case .ntfs: return nil
+        case .ntfs: return NTFSDriver.executable
         case .exfat: return "/sbin/mount_exfat"
         case .fat32: return "/sbin/mount_msdos"
         case .apfs: return "/sbin/mount_apfs"
@@ -42,6 +42,7 @@ struct VolumeDetails {
     let volumeName: String
     let fileSystemType: String
     let currentMount: String?
+    let isVolumeWritable: Bool?
     let size: Int64?
 }
 
@@ -60,7 +61,10 @@ struct VolumeScanResult {
 struct VolumeQuery {
     private static let commandSlots = DispatchSemaphore(value: 4)
     private let execute: CommandExecuting
-    init(execute: @escaping CommandExecuting = { CommandRunner().run(executable: $0, arguments: $1, timeout: $2) }) {
+    private let deadline: TimeInterval?
+    init(deadline: TimeInterval? = nil,
+         execute: @escaping CommandExecuting = { CommandRunner().run(executable: $0, arguments: $1, timeout: $2) }) {
+        self.deadline = deadline
         self.execute = execute
     }
 
@@ -72,19 +76,100 @@ struct VolumeQuery {
         return detail
     }
 
-    func refresh(_ configured: DiskInfo) throws -> DiskInfo {
+    enum RefreshPurpose {
+        case verification
+        case display(recent: DiskInfo? = nil, allowInventory: Bool = true)
+    }
+
+    struct InventoryFallback: Error {
+        let configured: DiskInfo
+        let failure: VolumeQueryFailure
+        fileprivate let recent: DiskInfo?
+    }
+
+    func refresh(_ configured: DiskInfo, for purpose: RefreshPurpose = .display()) throws -> DiskInfo {
         let detail: VolumeDetails
         do { detail = try details(identifier: configured.uuid) }
         catch let failure as VolumeQueryFailure {
-            // A failed command alone does not establish unplugging. Check a complete fresh inventory.
-            guard case .failed = failure,
-                  let inventory = try? enumerate(), inventory.issues.isEmpty else { throw failure }
-            let volumes = inventory.details.values.filter { fileSystemName($0) != nil }
-            guard volumes.allSatisfy({ ($0["VolumeUUID"] as? String).flatMap(UUID.init(uuidString:)) != nil }) else { throw failure }
-            if let found = volumes.first(where: { ($0["VolumeUUID"] as? String)?.uppercased() == configured.uuid.uppercased() }) {
-                detail = try volume(from: found)
-            } else { throw VolumeQueryFailure.offline }
+            // Defer only UUID lookup failures. A failed capacity query cannot indicate unplugging.
+            guard case .display(let recent, let allowInventory) = purpose, case .failed = failure else { throw failure }
+            let fallback = InventoryFallback(configured: configured, failure: failure, recent: recent)
+            guard allowInventory else { throw fallback }
+            return try (refreshFromInventory([fallback])[configured.uuid] ?? .failure(failure)).get()
         }
+        return try refresh(configured, with: detail, for: purpose)
+    }
+
+    // The caller waits for every UUID lookup before deciding whether a scan could revisit a timed-out device.
+    func refreshFromInventory(_ pending: [InventoryFallback], confirmed: [DiskInfo] = []) -> [String: Result<DiskInfo, VolumeQueryFailure>] {
+        guard !pending.isEmpty else { return [:] }
+        var volumes: [String: [String: Any]] = [:]
+        var duplicates = Set<String>()
+        var results: [String: Result<DiskInfo, VolumeQueryFailure>] = [:]
+        do {
+            let inventory = try enumerate(confirmingAbsence: true)
+            for raw in inventory.details.values {
+                guard let uuid = (raw["VolumeUUID"] as? String)?.uppercased() else { continue }
+                if volumes.updateValue(raw, forKey: uuid) != nil {
+                    duplicates.insert(uuid)
+                }
+            }
+            // The scan also observed devices whose UUID lookup succeeded earlier.
+            // Keep their capacity and resolved path only while the same mount survives.
+            for disk in confirmed {
+                do {
+                    if let issue = inventory.issues.first(where: { $0.device == disk.device }) { throw issue.failure }
+                    // The list itself can show a move or a clone even when an info query failed.
+                    guard !inventory.unidentifiedUUIDs.contains(disk.uuid),
+                          !inventory.uuids.contains(where: { $0.key != disk.device && $0.value.contains(disk.uuid) }) else {
+                        throw VolumeQueryFailure.failed("刷新期间设备已变化或卷 UUID 冲突，请重新刷新")
+                    }
+                    guard let raw = inventory.details[disk.device] else {
+                        if inventory.issues.isEmpty { throw VolumeQueryFailure.offline }
+                        continue
+                    }
+                    let detail = try volume(from: raw)
+                    guard detail.uuid == disk.uuid, detail.fileSystemType == disk.fileSystemType,
+                          (detail.currentMount ?? "").utf8.elementsEqual(disk.currentMount.utf8) else {
+                        throw VolumeQueryFailure.failed("刷新期间设备、文件系统或实际挂载点已变化，请重新刷新")
+                    }
+                    var latest = disk
+                    latest.isVolumeWritable = detail.isVolumeWritable
+                    latest.volumeName = detail.volumeName
+                    results[disk.uuid] = .success(latest)
+                } catch let failure as VolumeQueryFailure {
+                    results[disk.uuid] = .failure(failure)
+                }
+            }
+            if inventory.issues.contains(where: { $0.failure == .timedOut }) { throw VolumeQueryFailure.timedOut }
+            if let issue = inventory.issues.first { throw issue.failure }
+        } catch {
+            // The missing identity may belong to any pending UUID. No absence can be confirmed.
+            let timedOut = error as? VolumeQueryFailure == .timedOut
+            return pending.reduce(into: results) { results, item in
+                results[item.configured.uuid] = .failure(timedOut ? .timedOut : item.failure)
+            }
+        }
+
+        for item in pending where results[item.configured.uuid] == nil {
+            let uuid = item.configured.uuid
+            do {
+                guard !duplicates.contains(uuid.uppercased()) else { throw VolumeQueryFailure.malformed("卷 UUID 冲突") }
+                guard let raw = volumes[uuid.uppercased()] else { throw VolumeQueryFailure.offline }
+                let detail = try volume(from: raw)
+                results[uuid] = .success(try refresh(item.configured, with: detail, for: .display(recent: item.recent)))
+            } catch {
+                let failure = error as? VolumeQueryFailure ?? .failed(error.localizedDescription)
+                results[uuid] = .failure(failure)
+                // The caller already holds each unprocessed UUID's original lookup error.
+                // Publish the timeout before any other capacity query can block.
+                if failure == .timedOut { break }
+            }
+        }
+        return results
+    }
+
+    private func refresh(_ configured: DiskInfo, with detail: VolumeDetails, for purpose: RefreshPurpose) throws -> DiskInfo {
         guard detail.uuid == configured.uuid.uppercased() else { throw VolumeQueryFailure.malformed("卷 UUID 与请求不一致") }
         var result = configured
         result.device = detail.device
@@ -92,7 +177,17 @@ struct VolumeQuery {
         result.fileSystemType = detail.fileSystemType
         result.currentMount = detail.currentMount ?? ""
         result.isMounted = detail.currentMount != nil
-        result.usage = try detail.currentMount.map { try usage(at: $0) }
+        result.isVolumeWritable = detail.isVolumeWritable
+        result.usage = nil
+        if case .display(let recent, _) = purpose, let path = detail.currentMount {
+            // Only share the in-flight capacity sample. Always obtain fresh state and write flags.
+            if let recent = recent, result.hasSameIdentity(as: recent), recent.currentMount.utf8.elementsEqual(path.utf8),
+               let usage = recent.usage {
+                result.usage = usage
+            } else {
+                result.usage = try usage(at: path)
+            }
+        }
         return result
     }
 
@@ -145,6 +240,7 @@ struct VolumeQuery {
     }
 
     func identifyLoginVolumes(timing: LoginTiming, requirePhysical: Bool = false,
+                              resolveTargets: ((inout LoginInventory, [VolumeScanIssue]) -> Void)? = nil,
                               configuration: () -> LoginInventory) -> LoginInventory {
         var inventory = Inventory()
         do {
@@ -156,6 +252,12 @@ struct VolumeQuery {
         guard !timing.isCancelled() else { return LoginInventory() }
         // Listing devices can take seconds. Match the completed snapshot against the latest saved targets.
         var result = configuration()
+        // A timeout may prevent matching the selected device to a configured UUID.
+        if let device = timing.recheckDevice {
+            result.recheckTimedOut = inventory.issues.contains {
+                $0.failure == .timedOut && ($0.device == nil || $0.device == device)
+            }
+        }
         // An entry without a device still participates in target conflicts.
         for uuid in inventory.unidentifiedUUIDs { result.devicesByUUID[uuid] = [] }
         for device in inventory.order {
@@ -164,6 +266,8 @@ struct VolumeQuery {
             }
             if let path = inventory.details[device]?["MountPoint"] as? String, !path.isEmpty { result.mounts[device] = path }
         }
+        // The helper supplies an approved target. Login resolves editable paths only after matching devices.
+        resolveTargets?(&result, inventory.issues)
         for entry in result.targets {
             guard let devices = result.devicesByUUID[entry.uuid] else {
                 if let issue = inventory.issues.first {
@@ -193,7 +297,7 @@ struct VolumeQuery {
                     let volume = try volume(from: raw)
                     result.candidates.append(DiskInfo(uuid: entry.uuid, volumeName: volume.volumeName, mountPoint: entry.path,
                         device: volume.device, currentMount: volume.currentMount ?? "", isMounted: volume.currentMount != nil,
-                        fileSystemType: volume.fileSystemType))
+                        fileSystemType: volume.fileSystemType, isVolumeWritable: volume.isVolumeWritable))
                 } catch {
                     let failure = error as? VolumeQueryFailure ?? .failed(error.localizedDescription)
                     let issue = VolumeScanIssue(device: device, failure: failure)
@@ -204,8 +308,9 @@ struct VolumeQuery {
         return result
     }
 
-    private func enumerate(login: LoginTiming? = nil) throws -> Inventory {
+    private func enumerate(login: LoginTiming? = nil, confirmingAbsence: Bool = false) throws -> Inventory {
         let forLogin = login != nil
+        let requireIdentity = forLogin || confirmingAbsence
         let list = try propertyList(arguments: ["list", "-plist"])
         if let all = list["AllDisks"], !(all is [String]) { throw VolumeQueryFailure.malformed("卷列表") }
         if let nodes = list["AllDisksAndPartitions"], !(nodes is [[String: Any]]) { throw VolumeQueryFailure.malformed("卷列表") }
@@ -219,15 +324,15 @@ struct VolumeQuery {
             let uuid = (dictionary["VolumeUUID"] as? String)?.uppercased()
             if let device = dictionary["DeviceIdentifier"] as? String, !device.isEmpty {
                 identifiers.append(device)
-                if forLogin, let uuid = uuid { inventory.uuids[device, default: []].insert(uuid) }
-            } else if forLogin, let uuid = uuid {
+                if requireIdentity, let uuid = uuid { inventory.uuids[device, default: []].insert(uuid) }
+            } else if requireIdentity, let uuid = uuid {
                 inventory.unidentifiedUUIDs.insert(uuid)
             }
             if (dictionary["Content"] as? String)?.hasPrefix("Apple_APFS") == true || dictionary["APFSVolumes"] != nil { needsAPFS = true }
             for key in ["AllDisksAndPartitions", "Partitions", "APFSVolumes"] {
                 guard let value = dictionary[key] else { continue }
                 let children = value as? [[String: Any]]
-                if forLogin, children?.allSatisfy({ ($0["DeviceIdentifier"] as? String)?.isEmpty == false }) != true {
+                if requireIdentity, children?.allSatisfy({ ($0["DeviceIdentifier"] as? String)?.isEmpty == false }) != true {
                     inventory.issues.append(VolumeScanIssue(device: nil, failure: .malformed("卷列表不完整：" + key)))
                 }
                 children?.forEach(collect)
@@ -236,13 +341,14 @@ struct VolumeQuery {
         collect(list)
         var seen: Set<String> = []
         var pending: [String] = []
+        var stopFallback = false
         func read(_ device: String, timeout: TimeInterval = 3) {
             guard login?.isCancelled() != true else { return }
             do {
                 let raw = try info(device, timeout: timeout)
                 let apfs = raw["APFSContainerReference"] != nil || fileSystemName(raw).flatMap(VolumeFileSystem.init(name:)) == .apfs
-                if apfs || (forLogin && (raw["Content"] as? String)?.hasPrefix("Apple_APFS") == true) { needsAPFS = true }
-                if forLogin {
+                if apfs || (requireIdentity && (raw["Content"] as? String)?.hasPrefix("Apple_APFS") == true) { needsAPFS = true }
+                if requireIdentity {
                     guard raw["DeviceIdentifier"] as? String == device else {
                         throw VolumeQueryFailure.malformed("设备标识与清单不一致")
                     }
@@ -268,8 +374,12 @@ struct VolumeQuery {
                     pending.append(device)
                 }
             } catch {
-                pending.append(device)
                 let failure = error as? VolumeQueryFailure ?? .failed(error.localizedDescription)
+                // An incomplete fallback cannot prove absence. Return the timeout to
+                // the operation queue now instead of blocking on unrelated devices.
+                if confirmingAbsence && failure == .timedOut { stopFallback = true }
+                // Keep a timeout as the final observation for this device, including the preflight recheck.
+                if failure != .timedOut { pending.append(device) }
                 let issue = VolumeScanIssue(device: device, failure: failure)
                 if let index = inventory.issues.firstIndex(where: { $0.device == device }) {
                     inventory.issues[index] = issue
@@ -279,13 +389,13 @@ struct VolumeQuery {
             }
         }
         func load(_ device: String) {
-            guard seen.insert(device).inserted else { return }
+            guard !stopFallback, seen.insert(device).inserted else { return }
             inventory.order.append(device)
             read(device)
         }
         // Serial queries bound discovery process concurrency to one and cache every device once.
         identifiers.forEach(load)
-        if needsAPFS && login?.isCancelled() != true {
+        if needsAPFS && !stopFallback && login?.isCancelled() != true {
             let initialDevices = seen
             do {
                 let apfs = try propertyList(arguments: ["apfs", "list", "-plist"])
@@ -293,6 +403,7 @@ struct VolumeQuery {
                 for container in containers {
                     let reference = container["ContainerReference"] as? String
                     var volumes = container["Volumes"] as? [[String: Any]]
+                    if confirmingAbsence && volumes == nil { throw VolumeQueryFailure.malformed("APFS 卷列表不完整") }
                     if forLogin, let reference = reference, !initialDevices.contains(reference) {
                         // A newly listed container cannot add devices, but may identify an original one.
                         volumes = volumes?.filter { ($0["DeviceIdentifier"] as? String).map(initialDevices.contains) == true }
@@ -311,7 +422,7 @@ struct VolumeQuery {
                     }
                     for volume in volumes ?? [] {
                         guard let identifier = volume["DeviceIdentifier"] as? String, !identifier.isEmpty else {
-                            if forLogin {
+                            if requireIdentity {
                                 if let uuid = volume["APFSVolumeUUID"] as? String {
                                     inventory.unidentifiedUUIDs.insert(uuid.uppercased())
                                 }
@@ -319,7 +430,7 @@ struct VolumeQuery {
                             }
                             continue
                         }
-                        if forLogin, let uuid = volume["APFSVolumeUUID"] as? String {
+                        if requireIdentity, let uuid = volume["APFSVolumeUUID"] as? String {
                             inventory.uuids[identifier, default: []].insert(uuid.uppercased())
                         }
                         inventory.volumeContainers[identifier] = reference
@@ -452,7 +563,15 @@ struct VolumeQuery {
         return VolumeDetails(device: device, uuid: canonical,
             volumeName: (raw["VolumeName"] as? String) ?? "未命名卷", fileSystemType: fileSystem.displayName,
             currentMount: mount?.isEmpty == false ? mount : nil,
+            isVolumeWritable: fileSystem == .ntfs && mount?.isEmpty == false ? volumeWritable(raw) : nil,
             size: (raw["TotalSize"] as? NSNumber)?.int64Value ?? (raw["VolumeSize"] as? NSNumber)?.int64Value)
+    }
+
+    // WritableMedia describes the device. Require a boolean for the mounted volume itself.
+    private func volumeWritable(_ raw: [String: Any]) -> Bool? {
+        guard let value = (raw["WritableVolume"] ?? raw["Writable"]) as? NSNumber,
+              CFGetTypeID(value) == CFBooleanGetTypeID() else { return nil }
+        return value.boolValue
     }
 
     private func propertyList(arguments: [String], timeout: TimeInterval = 3) throws -> [String: Any] {
@@ -463,9 +582,18 @@ struct VolumeQuery {
     }
 
     private func output(executable: String, arguments: [String], timeout: TimeInterval = 3) throws -> Data {
-        Self.commandSlots.wait()
+        // Waiting for a process slot and running the process share the verification budget.
+        let limit = deadline.map { DispatchTime.now() + max(0, $0 - ProcessInfo.processInfo.systemUptime) }
+        guard Self.commandSlots.wait(timeout: limit ?? .distantFuture) == .success else {
+            throw VolumeQueryFailure.timedOut
+        }
         defer { Self.commandSlots.signal() }
-        let result = execute(executable, arguments, timeout)
+        let remaining = deadline.map { min(timeout, $0 - ProcessInfo.processInfo.systemUptime) } ?? timeout
+        guard remaining > 0 else { throw VolumeQueryFailure.timedOut }
+        let result = execute(executable, arguments, remaining)
+        if let deadline = deadline, ProcessInfo.processInfo.systemUptime >= deadline {
+            throw VolumeQueryFailure.timedOut
+        }
         guard result.success else {
             if result.outcome == .timedOut { throw VolumeQueryFailure.timedOut }
             throw VolumeQueryFailure.failed(result.message)
@@ -473,7 +601,7 @@ struct VolumeQuery {
         return result.stdout
     }
 
-    private func usage(at mount: String) throws -> String {
+    func usage(at mount: String) throws -> String {
         let data = try output(executable: "/bin/df", arguments: ["-h", mount])
         guard let output = String(data: data, encoding: .utf8) else { throw VolumeQueryFailure.malformed("卷用量") }
         let lines = output.components(separatedBy: "\n").filter { !$0.isEmpty }

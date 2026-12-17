@@ -6,6 +6,7 @@ enum CommandOutcome: Equatable {
     case signaled(Int32)
     case launchFailed(String)
     case timedOut
+    case volumeQueryTimedOut
     case outputIncomplete
     case ioFailed(String)
     case outputLimitExceeded
@@ -31,6 +32,7 @@ struct CommandResult {
         case .signaled(let signal): return "命令被信号终止：\(signal)" + (details.isEmpty ? "" : "；" + details)
         case .launchFailed(let error): return "命令启动失败：" + error
         case .timedOut: return processExited ? "命令执行超时" : "命令执行超时，进程退出尚未确认"
+        case .volumeQueryTimedOut: return "卷状态查询超时，请稍后刷新核实"
         case .outputIncomplete: return "命令输出未完整结束"
         case .ioFailed(let error): return "命令输出读取失败：" + error
         case .outputLimitExceeded: return "命令输出超过大小限制"
