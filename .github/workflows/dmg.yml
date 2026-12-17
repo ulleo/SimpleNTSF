@@ -1,0 +1,57 @@
+name: macOS DMG
+
+on:
+  pull_request:
+    branches: [master]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  dmg:
+    name: 测试并打包 umt
+    runs-on: macos-26
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: 运行模拟测试
+        run: |
+          test "$(uname -m)" = arm64
+          git rev-parse 'HEAD^{tree}'
+          xcodebuild -version
+          xcrun --show-sdk-version
+          ./test.sh
+
+      - name: 构建并核对应用
+        shell: bash
+        run: |
+          app="$RUNNER_TEMP/image/umt.app"
+          UMT_APP_DIR="$app" ./build.sh
+          plist="$app/Contents/Info.plist"
+          version="$(awk -F '"' '/static let appVersion =/ { print $2 }' Sources/Utilities/Constants.swift)"
+          test "$(plutil -extract CFBundleShortVersionString raw -o - "$plist")" = "$version"
+          test "$(plutil -extract CFBundleVersion raw -o - "$plist")" = "$version"
+          codesign --verify --deep --strict "$app"
+          codesign --verify --strict "$app/Contents/Helpers/umtHelper"
+          echo "UMT_VERSION=$version" >> "$GITHUB_ENV"
+
+      - name: 生成并校验磁盘映像
+        shell: bash
+        run: |
+          ln -s /Applications "$RUNNER_TEMP/image/Applications"
+          hdiutil create -volname "umt $UMT_VERSION" -srcfolder "$RUNNER_TEMP/image" \
+            -fs HFS+ -format UDZO umt.dmg
+          hdiutil verify umt.dmg
+          shasum -a 256 umt.dmg | tee SHA256SUMS.txt
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: umt-dmg
+          path: |
+            umt.dmg
+            SHA256SUMS.txt
+          if-no-files-found: error
