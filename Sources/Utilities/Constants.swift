@@ -6,7 +6,6 @@ enum Constants {
     static let appVersion = "1.3.0"
     static let configDirName = ".SimpleNTFS"
     static let configFileName = "ntfs-disks.conf"
-    static let mountNTFSPath = "/opt/homebrew/sbin/mount_ntfs"
     static let diskUtilPath = "/usr/sbin/diskutil"
     static let sudoersFilePath = "/etc/sudoers.d/simplentfs"
     

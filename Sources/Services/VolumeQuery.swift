@@ -14,35 +14,15 @@ enum VolumeFileSystem: String, CaseIterable {
         default: return nil
         }
     }
-    var mountExecutable: String { self == .ntfs ? Constants.mountNTFSPath : "/sbin/mount" }
-
-    func mountArguments(device: String, target: String) -> [String] {
-        let type: String?
+    // Only the Apple-supplied system drivers are eligible for privileged mounts.
+    var mountExecutable: String? {
         switch self {
-        case .ntfs: type = nil
-        case .exfat: type = "exfat"
-        case .fat32: type = "msdos"
-        case .apfs: type = "apfs"
-        case .hfsPlus: type = "hfs"
+        case .ntfs: return nil
+        case .exfat: return "/sbin/mount_exfat"
+        case .fat32: return "/sbin/mount_msdos"
+        case .apfs: return "/sbin/mount_apfs"
+        case .hfsPlus: return "/sbin/mount_hfs"
         }
-        return (type.map { ["-t", $0] } ?? []) + ["/dev/" + device, target]
-    }
-
-    func mount(device: String, target: String, execute: CommandExecuting) -> CommandResult {
-        let arguments = ["-n", mountExecutable] + mountArguments(device: device, target: target)
-        return execute("/usr/bin/sudo", arguments, 15)
-    }
-
-    static func unmount(device: String, execute: CommandExecuting) -> CommandResult {
-        execute("/usr/bin/sudo", ["-n", Constants.diskUtilPath, "unmount", "/dev/" + device], 10)
-    }
-
-    static var requiredPermissionCommands: [String] {
-        var commands: [String] = []
-        for fileSystem in allCases where !commands.contains(fileSystem.mountExecutable) {
-            commands.append(fileSystem.mountExecutable)
-        }
-        return commands + [Constants.diskUtilPath]
     }
 
     var displayName: String {
@@ -149,7 +129,7 @@ struct VolumeQuery {
 
     private struct Inventory {
         var order: [String] = []
-        var uuids: [String: String] = [:]
+        var uuids: [String: Set<String>] = [:]
         var unidentifiedUUIDs = Set<String>()
         var details: [String: [String: Any]] = [:]
         var issues: [VolumeScanIssue] = []
@@ -164,7 +144,8 @@ struct VolumeQuery {
         let recheckDevice: String?
     }
 
-    func identifyLoginVolumes(timing: LoginTiming, configuration: () -> LoginInventory) -> LoginInventory {
+    func identifyLoginVolumes(timing: LoginTiming, requirePhysical: Bool = false,
+                              configuration: () -> LoginInventory) -> LoginInventory {
         var inventory = Inventory()
         do {
             inventory = try enumerate(login: timing)
@@ -178,7 +159,7 @@ struct VolumeQuery {
         // An entry without a device still participates in target conflicts.
         for uuid in inventory.unidentifiedUUIDs { result.devicesByUUID[uuid] = [] }
         for device in inventory.order {
-            if let uuid = inventory.uuids[device] {
+            for uuid in inventory.uuids[device] ?? [] {
                 result.devicesByUUID[uuid, default: []].append(device)
             }
             if let path = inventory.details[device]?["MountPoint"] as? String, !path.isEmpty { result.mounts[device] = path }
@@ -203,7 +184,7 @@ struct VolumeQuery {
                     result.issues.append(LoginIssue(uuid: entry.uuid, unconfirmed: issue))
                     continue
                 }
-                let external = externalAtLogin(device, inventory: inventory)
+                let external = externalAtLogin(device, inventory: inventory, requirePhysical: requirePhysical)
                 if external == false, devices.count == 1 { result.skipped[entry.uuid] = .internalVolume }
                 guard external != false, let raw = inventory.details[device] else { continue }
                 do {
@@ -238,7 +219,7 @@ struct VolumeQuery {
             let uuid = (dictionary["VolumeUUID"] as? String)?.uppercased()
             if let device = dictionary["DeviceIdentifier"] as? String, !device.isEmpty {
                 identifiers.append(device)
-                inventory.uuids[device] = uuid
+                if forLogin, let uuid = uuid { inventory.uuids[device, default: []].insert(uuid) }
             } else if forLogin, let uuid = uuid {
                 inventory.unidentifiedUUIDs.insert(uuid)
             }
@@ -259,14 +240,13 @@ struct VolumeQuery {
             guard login?.isCancelled() != true else { return }
             do {
                 let raw = try info(device, timeout: timeout)
+                let apfs = raw["APFSContainerReference"] != nil || fileSystemName(raw).flatMap(VolumeFileSystem.init(name:)) == .apfs
+                if apfs || (forLogin && (raw["Content"] as? String)?.hasPrefix("Apple_APFS") == true) { needsAPFS = true }
                 if forLogin {
                     guard raw["DeviceIdentifier"] as? String == device else {
                         throw VolumeQueryFailure.malformed("设备标识与清单不一致")
                     }
                     let uuid = (raw["VolumeUUID"] as? String).flatMap(UUID.init(uuidString:))?.uuidString
-                    if let original = inventory.uuids[device], original != uuid {
-                        throw VolumeQueryFailure.malformed("卷 UUID 与首次扫描不一致")
-                    }
                     // A partition type such as Microsoft Basic Data does not rule out a volume.
                     let content = raw["Content"] as? String
                     let storage = content?.hasPrefix("Apple_APFS") == true || content == "Microsoft Reserved" ||
@@ -274,16 +254,15 @@ struct VolumeQuery {
                     let partition = device.dropFirst(4).contains("s") && raw["Whole"] as? Bool != true
                     let volumeEvidence = (raw["VolumeName"] as? String)?.isEmpty == false ||
                         (raw["MountPoint"] as? String)?.isEmpty == false || fileSystemName(raw) != nil
-                    if uuid == nil, volumeEvidence || raw["VolumeUUID"] != nil || (partition && !storage) {
+                    if uuid == nil, inventory.uuids[device] != nil || volumeEvidence ||
+                        raw["VolumeUUID"] != nil || (partition && !storage) {
                         inventory.details[device] = raw // retain mount occupancy even without an identity
                         throw VolumeQueryFailure.missingUUID
                     }
-                    inventory.uuids[device] = uuid
+                    if let uuid = uuid { inventory.uuids[device, default: []].insert(uuid) }
                 }
                 inventory.details[device] = raw
                 inventory.issues.removeAll { $0.device == device }
-                let apfs = raw["APFSContainerReference"] != nil || fileSystemName(raw).flatMap(VolumeFileSystem.init(name:)) == .apfs
-                if apfs { needsAPFS = true }
                 if forLogin, raw["VolumeUUID"] != nil, raw["Internal"] as? Bool != true,
                    fileSystemName(raw) == nil || (!apfs && externalAtLogin(device, inventory: inventory) == nil) {
                     pending.append(device)
@@ -312,20 +291,25 @@ struct VolumeQuery {
                 let apfs = try propertyList(arguments: ["apfs", "list", "-plist"])
                 guard let containers = apfs["Containers"] as? [[String: Any]] else { throw VolumeQueryFailure.malformed("APFS 容器关系") }
                 for container in containers {
-                    guard let reference = container["ContainerReference"] as? String else {
-                        throw VolumeQueryFailure.malformed("APFS 容器缺少标识")
+                    let reference = container["ContainerReference"] as? String
+                    var volumes = container["Volumes"] as? [[String: Any]]
+                    if forLogin, let reference = reference, !initialDevices.contains(reference) {
+                        // A newly listed container cannot add devices, but may identify an original one.
+                        volumes = volumes?.filter { ($0["DeviceIdentifier"] as? String).map(initialDevices.contains) == true }
+                        if volumes?.isEmpty != false { continue }
                     }
-                    if forLogin && !initialDevices.contains(reference) { continue }
                     let physical = container["PhysicalStores"] as? [[String: Any]] ?? []
                     let stores = physical.compactMap { $0["DeviceIdentifier"] as? String }
-                    if forLogin && (stores.isEmpty || stores.count != physical.count ||
-                                    !stores.allSatisfy(initialDevices.contains) || !(container["Volumes"] is [[String: Any]])) {
+                    let complete = !forLogin || (reference.map(initialDevices.contains) == true &&
+                        !stores.isEmpty && stores.count == physical.count && stores.allSatisfy(initialDevices.contains) && volumes != nil)
+                    if complete {
+                        guard let reference = reference else { throw VolumeQueryFailure.malformed("APFS 容器缺少标识") }
+                        inventory.physicalStores[reference] = stores
+                        if !forLogin { stores.forEach(load) }
+                    } else {
                         inventory.issues.append(VolumeScanIssue(device: reference, failure: .malformed("APFS 物理存储关系不完整")))
-                        continue
                     }
-                    inventory.physicalStores[reference] = stores
-                    if !forLogin { stores.forEach(load) }
-                    for volume in container["Volumes"] as? [[String: Any]] ?? [] {
+                    for volume in volumes ?? [] {
                         guard let identifier = volume["DeviceIdentifier"] as? String, !identifier.isEmpty else {
                             if forLogin {
                                 if let uuid = volume["APFSVolumeUUID"] as? String {
@@ -335,11 +319,17 @@ struct VolumeQuery {
                             }
                             continue
                         }
-                        if !seen.contains(identifier) {
-                            inventory.uuids[identifier] = (volume["APFSVolumeUUID"] as? String)?.uppercased()
+                        if forLogin, let uuid = volume["APFSVolumeUUID"] as? String {
+                            inventory.uuids[identifier, default: []].insert(uuid.uppercased())
                         }
                         inventory.volumeContainers[identifier] = reference
-                        load(identifier)
+                        if complete {
+                            load(identifier)
+                        } else if seen.insert(identifier).inserted {
+                            // Count the identity for conflicts without querying devices on unverified stores.
+                            inventory.order.append(identifier)
+                            inventory.issues.append(VolumeScanIssue(device: identifier, failure: .unknownLocation))
+                        }
                     }
                 }
             } catch let failure as VolumeQueryFailure {
@@ -367,19 +357,35 @@ struct VolumeQuery {
            !inventory.issues.contains(where: { $0.device == device }) {
             read(device)
         }
+        // A later successful query cannot erase conflicting evidence from this scan.
+        for device in inventory.order where (inventory.uuids[device]?.count ?? 0) > 1 {
+            inventory.issues.append(VolumeScanIssue(device: device, failure: .malformed("同一设备报告的卷 UUID 不一致")))
+        }
         return inventory
     }
 
     // A synthesized volume's own Internal flag cannot prove its physical origin.
-    private func externalAtLogin(_ device: String, inventory: Inventory) -> Bool? {
+    private func externalAtLogin(_ device: String, inventory: Inventory, requirePhysical: Bool = false) -> Bool? {
         func physical(_ id: String) -> Bool? {
             guard let raw = inventory.details[id], raw["VirtualOrPhysical"] as? String != "Virtual" else { return nil }
+            if requirePhysical {
+                // Partitions often omit VirtualOrPhysical. The whole disk must positively
+                // identify a physical device, including for each APFS physical store.
+                let parent = raw["ParentWholeDisk"] as? String ?? id
+                guard let disk = inventory.details[parent], disk["VirtualOrPhysical"] as? String == "Physical",
+                      raw["VirtualOrPhysical"] == nil || raw["VirtualOrPhysical"] as? String == "Physical",
+                      !inventory.issues.contains(where: { $0.device == parent || $0.device == id }),
+                      let internalDisk = disk["Internal"] as? Bool,
+                      raw["Internal"] == nil || raw["Internal"] as? Bool == internalDisk else { return nil }
+                return !internalDisk
+            }
             if let value = raw["Internal"] as? Bool { return !value }
             guard let parent = raw["ParentWholeDisk"] as? String, let disk = inventory.details[parent],
                   disk["VirtualOrPhysical"] as? String != "Virtual" else { return nil }
             return (disk["Internal"] as? Bool).map { !$0 }
         }
         guard let raw = inventory.details[device] else { return nil }
+        if requirePhysical, raw["Internal"] as? Bool == true { return false }
         let reference = raw["APFSContainerReference"] as? String
         if reference != nil || inventory.volumeContainers[device] != nil ||
             fileSystemName(raw).flatMap(VolumeFileSystem.init(name:)) == .apfs {

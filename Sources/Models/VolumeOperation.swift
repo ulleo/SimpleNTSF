@@ -9,11 +9,7 @@ enum VolumeOperation: Equatable {
     static let verificationInterval: TimeInterval = 0.25
 
     func verificationFailure(actual: DiskInfo, targetMountPoint: String,
-                             equivalent: (String, String) -> Bool = { current, target in
-        guard let lhs = try? MountPoint.resolvedPath(current),
-              let rhs = try? MountPoint.resolvedPath(target) else { return false }
-        return lhs == rhs
-    }) -> String? {
+                             equivalent: (String, String) -> Bool = LoginMountPoint.equivalent) -> String? {
         guard actual.isStateConfirmed else { return nil }
         switch self {
         case .unmount:
@@ -36,6 +32,7 @@ struct VolumeOperationResult: Equatable {
     var commandOutcome: CommandOutcome? = nil
     var authorizationDenied = false
     var verificationFailure: String? = nil
+    var skipped = false
 
     var success: Bool { commandSucceeded && queryState == .confirmed && verificationFailure == nil }
     var message: String {

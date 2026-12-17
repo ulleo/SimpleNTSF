@@ -1,8 +1,8 @@
 import SwiftUI
 
 struct ContentView: View {
-    @StateObject private var manager = DiskManager()
-    @StateObject private var permissionSetup = PermissionSetup()
+    @EnvironmentObject private var manager: DiskManager
+    @EnvironmentObject private var permissionSetup: PermissionSetup
     @EnvironmentObject private var login: LoginPreferences
     @State private var selection: String?
     @State private var showingSettings = false
@@ -20,7 +20,7 @@ struct ContentView: View {
             ?? manager.disks.first
     }
 
-    private var busy: Bool { manager.isBatchOperating || !manager.operatingUUIDs.isEmpty }
+    private var busy: Bool { permissionSetup.isConfiguring || manager.isBatchOperating || !manager.operatingUUIDs.isEmpty }
 
     var body: some View {
         HStack(spacing: 0) {
@@ -34,7 +34,7 @@ struct ContentView: View {
                     SettingsView(permissions: permissionSetup, authorizationFailures: manager.authorizationFailures)
                 } else if let disk = selectedDisk {
                     let operating = manager.operatingUUIDs.contains(disk.uuid)
-                    VolumeDetail(disk: disk, operating: operating, batch: manager.isBatchOperating,
+                    VolumeDetail(disk: disk, operating: operating, batch: manager.isBatchOperating || permissionSetup.isConfiguring,
                                  result: manager.operationResults[disk.uuid],
                                  onOperation: { operate(disk, operation: $0) },
                                  onEdit: { editingDisk = disk }, onDelete: { deletingDisk = disk },

@@ -27,6 +27,8 @@ struct SimpleNTFSApp: App {
         WindowGroup {
             ContentView()
                 .environmentObject(appDelegate.login)
+                .environmentObject(appDelegate.volumes)
+                .environmentObject(appDelegate.permissions)
         }
         .commands {
             CommandGroup(replacing: .appTermination) {
@@ -42,6 +44,8 @@ struct SimpleNTFSApp: App {
 @MainActor
 class AppDelegate: NSObject, NSApplicationDelegate {
     let login = LoginPreferences()
+    let volumes = DiskManager()
+    let permissions = PermissionSetup()
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
         let deferred = login.deferTerminationIfNeeded { sender.reply(toApplicationShouldTerminate: true) }

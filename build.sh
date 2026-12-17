@@ -22,8 +22,18 @@ while IFS= read -r source; do SWIFT_FILES+=("$source"); done < <(find "$SOURCES_
 echo "🔨 开始编译..."
 swiftc -sdk "$SDK" -target arm64-apple-macos12.0 -O "${SWIFT_FILES[@]}" -o "$STAGING_DIR/SimpleNTFS"
 
+# Keep UI, editable configuration, login registration and the installer out of the privileged binary.
+swiftc -sdk "$SDK" -target arm64-apple-macos12.0 -O -whole-module-optimization \
+    "$SCRIPT_DIR/Helper/SimpleNTFSHelper.swift" \
+    "$SOURCES_DIR/Models"/{DiskInfo,DiscoveredVolume,LoginInventory}.swift \
+    "$SOURCES_DIR/Utilities"/{Constants,MountPoint}.swift \
+    "$SOURCES_DIR/Services"/{CommandRunner,LoginMountPoint,MountPolicy,RestrictedOperation,VolumeQuery}.swift \
+    -o "$STAGING_DIR/SimpleNTFSHelper"
+codesign --force --sign - --options runtime "$STAGING_DIR/SimpleNTFSHelper"
+
 # Publish only after a successful compile; never clear an existing build or app directory.
-mkdir -p "$APP_BUNDLE/Contents/MacOS"
+mkdir -p "$APP_BUNDLE/Contents/MacOS" "$APP_BUNDLE/Contents/Helpers"
+cp "$STAGING_DIR/SimpleNTFSHelper" "$APP_BUNDLE/Contents/Helpers/SimpleNTFSHelper"
 cp "$STAGING_DIR/SimpleNTFS" "$BUILD_DIR/SimpleNTFS"
 cp "$STAGING_DIR/SimpleNTFS" "$APP_BUNDLE/Contents/MacOS/SimpleNTFS"
 

@@ -67,8 +67,10 @@ private final class Login: LoginItem {
             let data = try! PropertyListSerialization.data(fromPropertyList: output, format: .xml, options: 0)
             return CommandResult(outcome: .exited(0), stdout: data)
         }
-        precondition(path == "/usr/bin/sudo")
-        let device = String(args[args.count - 2].dropFirst(5))
+        precondition(path == "/usr/bin/sudo" && timeout == 45 && args.count == 9)
+        let device = args[6]
+        precondition(args.prefix(5) == ["-n", "-k", "--", MountPolicy.executable, "mount"] &&
+                     args[5] == (device == "disk20s1" ? a : b) && args[7] == "exFAT")
         commands.append(device)
         if failures.contains(device) { return CommandResult(outcome: .timedOut) }
         mounted[device] = args.last

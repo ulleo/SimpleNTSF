@@ -48,11 +48,13 @@ struct CommandRunner {
         self.outputLimit = max(0, outputLimit)
     }
 
-    func run(executable: String, arguments: [String], timeout: TimeInterval) -> CommandResult {
+    func run(executable: String, arguments: [String], timeout: TimeInterval,
+             environment: [String: String]? = nil) -> CommandResult {
         let started = ProcessInfo.processInfo.systemUptime
         let process = Process()
         process.executableURL = URL(fileURLWithPath: executable)
         process.arguments = arguments
+        if let environment = environment { process.environment = environment }
         let output = Pipe()
         let error = Pipe()
         process.standardOutput = output

@@ -98,6 +98,24 @@ struct BatchOperationTests {
                "batch must explain the actual state and release busy")
         print("PASS: batch reports commands that did not achieve the requested state as failures")
 
+        var checks = 0
+        let reversed = DiskManager(configURL: config, queryDisk: { disk in
+            checks += 1
+            var result = disk
+            result.device = "disk99s1"
+            result.isMounted = checks == 2
+            result.currentMount = result.isMounted ? disk.mountPoint : ""
+            return result
+        }, executeOperation: { _, _ in (true, "ok") })
+        refresh(reversed)
+        var reversedResult: BatchOperationResult?
+        reversed.performBatch(operation: .mount) { reversedResult = $0 }
+        waitUntil("final refresh must complete") { reversedResult != nil }
+        expect(reversedResult?.items.first?.status == .failed &&
+               reversedResult?.items.first?.operationResult?.success == true,
+               "retain initial success but report contradictory final status")
+        print("PASS: final batch refresh detects reverted mounts")
+
         try uuids.map { "\($0):\(target)/\($0)\n" }.joined().write(to: config, atomically: true, encoding: .utf8)
         let firstStarted = DispatchSemaphore(value: 0)
         let releaseFirst = DispatchSemaphore(value: 0)

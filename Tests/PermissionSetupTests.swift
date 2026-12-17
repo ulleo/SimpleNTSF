@@ -2,73 +2,184 @@ import Foundation
 
 @main
 struct PermissionSetupTests {
+    static let policy = MountPolicy(uid: getuid(), home: "/Users/alice", targets: ["ID": "/Users/alice/O'Brien 磁盘"])
+    static let legacy = "alice ALL=(ALL) NOPASSWD: EXEC: /opt/homebrew/sbin/mount_ntfs, /sbin/mount, /usr/sbin/diskutil"
+
     static func main() throws {
-        let complete = "alice ALL=(ALL) NOPASSWD: EXEC: /opt/homebrew/sbin/mount_ntfs, /sbin/mount, /usr/sbin/diskutil"
-        var authorizationScript = ""
+        let temporary = realpath(FileManager.default.temporaryDirectory.path, nil)!
+        defer { free(temporary) }
+        let root = URL(fileURLWithPath: String(cString: temporary)).appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let helper = root.appendingPathComponent("Test 'helper'")
+        try Data("mock helper, never executed".utf8).write(to: helper)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: helper.path)
+        let generated = try PermissionConfiguration.generatedContent(username: "alice")
+        var authorizationScript = "", install = "", revoke = ""
         let gate = DispatchSemaphore(value: 0)
-        let setup = PermissionSetup(username: "alice", execute: { executable, arguments, timeout in
-            precondition(executable == "/usr/bin/osascript")
+        let setup = PermissionSetup(username: "alice", helper: helper, execute: { executable, arguments, timeout in
+            precondition(executable == "/usr/bin/osascript" && arguments.count == 3 && arguments[0] == "-e")
             authorizationScript = arguments[1]
+            install = arguments[2]
             precondition(timeout >= 120, "管理员交互不能使用短查询时限")
             gate.wait()
-            return CommandResult(outcome: .exited(0), stdout: Data(complete.utf8))
+            return CommandResult(outcome: .exited(0), stdout: Data(generated.utf8))
         }, readStatus: { .missing })
         var result: PermissionSetup.Result?
-        setup.configure { result = $0 }
+        setup.configure(policy: policy) { result = $0 }
+        setup.revoke { _ in fatalError("授权处理中不能并发撤销") }
         precondition(setup.isConfiguring && result == nil, "等待授权时必须保持忙碌")
         gate.signal()
         wait { result != nil }
-        precondition(result == .configured && !setup.isConfiguring && setup.status == .configured,
-                     "安装后核实完整配置才可完成成功")
-        let cancelled = PermissionSetup(username: "alice", execute: { _, _, _ in
-            CommandResult(outcome: .exited(0), stdout: Data("SIMPLENTFS_AUTH_CANCELLED".utf8))
-        }, readStatus: { .configured })
-        var cancellation: PermissionSetup.Result?
-        cancelled.configure { cancellation = $0 }
-        wait { cancellation != nil }
-        precondition(cancellation == .cancelled && !cancelled.isConfiguring,
-                     "取消授权必须明确结束，旧配置存在也不能报本次成功")
-        let timeout = PermissionSetup(username: "alice", execute: { _, _, _ in
-            CommandResult(outcome: .timedOut, processExited: false, outputComplete: false)
-        }, readStatus: { .configured })
-        var timeoutResult: PermissionSetup.Result?
-        timeout.configure { timeoutResult = $0 }
-        wait { timeoutResult != nil }
-        guard case .unconfirmed = timeoutResult else { fatalError("超时不能宣称安装没有发生") }
-        precondition(!timeout.isConfiguring && timeout.status == .configured)
-        let invalidUser = PermissionSetup(username: "alice ALL=(ALL)", execute: { _, _, _ in
-            fatalError("不支持的用户名必须在请求授权前拒绝")
-        }, readStatus: { .missing })
-        var invalidResult: PermissionSetup.Result?
-        invalidUser.configure { invalidResult = $0 }
-        wait { invalidResult != nil }
-        guard case .failed = invalidResult else { fatalError("用户名不能被静默修改") }
-        precondition(!invalidUser.isConfiguring)
+        precondition(result == .configured && !setup.isConfiguring && setup.status == .configured)
+
+        let revoking = PermissionSetup(username: "alice", execute: { _, arguments, _ in
+            revoke = arguments[2]
+            return CommandResult(outcome: .exited(0), stdout: Data("SIMPLENTFS_REVOKED\n".utf8))
+        }, readStatus: { .legacy })
+        revoking.revoke { result = $0 }
+        wait { !revoking.isConfiguring }
+        precondition(result == .revoked && revoking.status == .missing)
+
         let cases: [(CommandResult, String)] = [
+            (CommandResult(outcome: .exited(0), stdout: Data("SIMPLENTFS_AUTH_CANCELLED\n".utf8)), "取消"),
+            (CommandResult(outcome: .timedOut, processExited: false, outputComplete: false), "未确认"),
+            (CommandResult(outcome: .exited(0), stdout: Data(generated.utf8), outputComplete: false), "未确认"),
             (CommandResult(outcome: .launchFailed("missing executable")), "启动失败"),
             (CommandResult(outcome: .exited(1), stderr: Data("installation denied".utf8)), "installation denied"),
-            (CommandResult(outcome: .exited(0), stdout: Data("alice ALL=(ALL) NOPASSWD: /opt/homebrew/sbin/mount_ntfs".utf8)), "缺少"),
+            (CommandResult(outcome: .exited(0), stdout: Data(legacy.utf8)), "旧版"),
+            (CommandResult(outcome: .exited(0), stdout: Data((generated + legacy).utf8)), "自定义"),
             (CommandResult(outcome: .exited(0)), "缺少"),
-            (CommandResult(outcome: .exited(0), stdout: Data(complete.replacingOccurrences(of: "alice", with: "mallory").utf8)), "缺少")
+            (CommandResult(outcome: .exited(0), stdout: Data(generated.dropLast(4).utf8)), "自定义"),
+            (CommandResult(outcome: .exited(0), stdout: Data(generated.replacingOccurrences(of: "alice", with: "mallory").utf8)), "自定义")
         ]
         for (command, diagnostic) in cases {
-            let failed = PermissionSetup(username: "alice", execute: { _, _, _ in command }, readStatus: { .configured })
-            var failure: PermissionSetup.Result?
-            failed.configure { failure = $0 }
-            wait { failure != nil }
-            precondition(!failed.isConfiguring && failure?.success == false && failure!.message.contains(diagnostic),
-                         "执行异常/不完整readback不能因旧配置存在而成功，且必须释放忙碌状态")
+            let failed = PermissionSetup(username: "alice", helper: helper, execute: { _, _, _ in command }, readStatus: { .configured })
+            failed.configure(policy: policy)
+            wait { !failed.isConfiguring }
+            precondition(failed.result?.success == false && failed.result!.message.contains(diagnostic),
+                         "执行异常或不完整回读不能因旧配置存在而成功")
+            if command.outcome == .timedOut {
+                guard case .unconfirmed = failed.result else { fatalError("超时不能宣称安装没有发生") }
+            }
+            if diagnostic == "取消" { precondition(failed.result == .cancelled) }
         }
-        let hyphenated = try PermissionConfiguration.generatedContent(username: "john-doe")
-        precondition(hyphenated.hasPrefix("john-doe ALL="),
-                     "保留实际用户名，不能删掉连字符")
-        // Compile, but never execute, the authorization script. This cannot request admin access.
-        let compiled = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".scpt")
-        defer { try? FileManager.default.removeItem(at: compiled) }
+        let invalid = PermissionSetup(username: "alice ALL=(ALL)", helper: helper, execute: { _, _, _ in
+            fatalError("不支持的用户名必须在请求授权前拒绝")
+        }, readStatus: { .missing })
+        invalid.configure(policy: policy)
+        wait { !invalid.isConfiguring }
+        guard case .failed = invalid.result else { fatalError("用户名不能被静默修改") }
+
+        // Compile only. Never run AppleScript or authorize a command.
+        let compiled = root.appendingPathComponent("compiled.scpt")
         let syntax = CommandRunner().run(executable: "/usr/bin/osacompile",
                                          arguments: ["-o", compiled.path, "-e", authorizationScript], timeout: 10)
         precondition(syntax.success, "授权脚本必须可编译：" + syntax.message)
+        for script in [install, revoke] {
+            let parse = CommandRunner().run(executable: "/bin/sh", arguments: ["-n", "-c", script], timeout: 5)
+            precondition(parse.success, "shell 语法错误：" + parse.message)
+        }
+        try simulate(root: root, helper: helper, install: install, revoke: revoke, generated: generated)
         print("PermissionSetupTests passed")
+    }
+
+    /// Remap only the fixed destination variables. Keep the actual rule, digests and
+    /// staged file modes intact. No elevated command or system policy participates.
+    static func simulate(root: URL, helper: URL, install: String, revoke: String, generated: String) throws {
+        let manager = FileManager.default
+        for path in ["private/etc/sudoers.d", "Library/PrivilegedHelperTools"] {
+            try manager.createDirectory(at: root.appendingPathComponent(path), withIntermediateDirectories: true)
+        }
+        let rule = root.appendingPathComponent("private/etc/sudoers.d/simplentfs")
+        let dir = root.appendingPathComponent(MountPolicy.directory)
+        let installed = root.appendingPathComponent(MountPolicy.executable)
+        let approved = root.appendingPathComponent(MountPolicy.file)
+        let mock = """
+        mock_read_as_user() { shift 4; "$@"; }
+        mock_user() { echo '\(getuid())'; }
+        """
+        func run(_ script: String, succeeds: Bool = true) {
+            let sandbox = script
+                .replacingOccurrences(of: "rule='/private/etc/sudoers.d/simplentfs'", with: "rule='\(rule.path)'")
+                .replacingOccurrences(of: "dir='\(MountPolicy.directory)'", with: "dir='\(dir.path)'")
+                .replacingOccurrences(of: "directory /private", with: "directory \(root.path)/private")
+                .replacingOccurrences(of: "directory /Library", with: "directory \(root.path)/Library")
+                .replacingOccurrences(of: "/usr/bin/id -u", with: "mock_user")
+                .replacingOccurrences(of: "/usr/bin/sudo ", with: "mock_read_as_user ")
+                .replacingOccurrences(of: "/usr/sbin/chown", with: "/usr/bin/true")
+                .replacingOccurrences(of: "/usr/sbin/visudo -cf", with: "/bin/test -s")
+                .replacingOccurrences(of: "0:[0-7][0145][0145]", with: "\(getuid()):[0-7][0145][0145]")
+                .replacingOccurrences(of: "'0:0:755'", with: "'\(getgid()):0:755'")
+                .replacingOccurrences(of: "0:0:$2:1", with: "\(getgid()):0:$2:1")
+            precondition(sandbox.contains("rule='\(rule.path)'") && sandbox.contains("dir='\(dir.path)'"))
+            for forbidden in ["/usr/bin/sudo ", "/usr/sbin/visudo ", "/usr/sbin/chown ", "directory /private\n", "directory /private/etc", "directory /Library"] {
+                precondition(!sandbox.contains(forbidden))
+            }
+            let result = CommandRunner().run(executable: "/bin/sh", arguments: ["-c", mock + "\n" + sandbox], timeout: 10)
+            precondition(result.success == succeeds, "隔离脚本返回错误状态：" + result.message)
+            if succeeds {
+                let output = String(decoding: result.stdout, as: UTF8.self)
+                precondition(output == (script == revoke ? "SIMPLENTFS_REVOKED\n" : generated))
+            }
+        }
+
+        func writeRule(_ contents: String) throws {
+            try Data(contents.utf8).write(to: rule, options: .atomic)
+            try manager.setAttributes([.posixPermissions: 0o440], ofItemAtPath: rule.path)
+        }
+        func readRule() throws -> String { try String(contentsOf: rule, encoding: .utf8) }
+
+        run(install)
+        let files = try [rule, installed, approved].map { try Data(contentsOf: $0) }
+        let expectedHelper = try Data(contentsOf: helper)
+        let expectedPolicy = try JSONDecoder().decode(MountPolicy.self, from: files[2])
+        precondition(files[0] == Data(generated.utf8) && files[1] == expectedHelper && expectedPolicy == policy)
+        run(install)
+        run(install.replacingOccurrences(of: "\nverify_install \"$dir\" \"$rule\"", with: "\nexit 1"), succeeds: false)
+        let restored = try [rule, installed, approved].map { try Data(contentsOf: $0) }
+        precondition(files == restored, "发布失败后必须恢复全部文件")
+        try Data("{\"uid\":0}".utf8).write(to: approved)
+        run(install, succeeds: false)
+        run(revoke, succeeds: false)
+        try files[2].write(to: approved)
+        try manager.setAttributes([.posixPermissions: 0o666], ofItemAtPath: approved.path)
+        run(revoke, succeeds: false)
+        try manager.setAttributes([.posixPermissions: 0o600], ofItemAtPath: approved.path)
+        run(revoke)
+        precondition(!manager.fileExists(atPath: rule.path) && !manager.fileExists(atPath: dir.path))
+
+        let original = " \t" + legacy.replacingOccurrences(of: ", ", with: ",\t") + "  "
+        try writeRule(original)
+        run(install.replacingOccurrences(of: "/usr/sbin/visudo -cf", with: "/usr/bin/false"), succeeds: false)
+        run(install.replacingOccurrences(of: "/usr/bin/base64 -D", with: "/bin/cat"), succeeds: false)
+        try Data("changed".utf8).write(to: helper)
+        run(install, succeeds: false)
+        try expectedHelper.write(to: helper)
+        let renamed = root.appendingPathComponent("original-helper")
+        try manager.moveItem(at: helper, to: renamed)
+        try manager.createSymbolicLink(at: helper, withDestinationURL: renamed)
+        run(install, succeeds: false)
+        try manager.removeItem(at: helper)
+        try manager.moveItem(at: renamed, to: helper)
+        let beforeMigration = try readRule()
+        precondition(beforeMigration == original, "授权期间助手或策略变化时必须保留旧规则")
+        run(install)
+        run(revoke)
+        try writeRule(legacy.replacingOccurrences(of: "EXEC:", with: "NOEXEC:"))
+        run(revoke)
+        for custom in [legacy + "\n# custom", legacy + "\0", legacy.replacingOccurrences(of: "alice", with: "bob"),
+                       generated + legacy, "%admin ALL=(ALL) NOPASSWD: /usr/sbin/diskutil"] {
+            try writeRule(custom)
+            run(install, succeeds: false)
+            run(revoke, succeeds: false)
+            let retained = try readRule()
+            precondition(retained == custom, "不得覆盖或删除其他用户和未知规则")
+        }
+        try manager.removeItem(at: rule)
+        try manager.createSymbolicLink(at: rule, withDestinationURL: helper)
+        run(install, succeeds: false)
+        run(revoke, succeeds: false)
     }
 
     static func wait(_ condition: () -> Bool) {

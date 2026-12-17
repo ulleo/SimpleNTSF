@@ -10,6 +10,7 @@ private struct OperationExecution {
     var message: String
     var commandOutcome: CommandOutcome? = nil
     var authorizationDenied = false
+    var skipped = false
 }
 
 // MARK: - Disk Manager
@@ -215,6 +216,9 @@ class DiskManager: ObservableObject {
                 do {
                     var queried = try self.queryDisk?(disk) ?? VolumeQuery(execute: self.executeCommand).refresh(disk)
                     if queried.isTimeout { throw VolumeQueryFailure.timedOut }
+                    guard queried.uuid.uppercased() == disk.uuid.uppercased() else {
+                        throw VolumeQueryFailure.malformed("卷 UUID 与请求不一致")
+                    }
                     queried.uuid = disk.uuid
                     queried.mountPoint = disk.mountPoint
                     queried.queryState = .confirmed
@@ -325,11 +329,20 @@ class DiskManager: ObservableObject {
             self.isVerifyingBatch = true
             self.loadConfig {
                 let verifiedResults = results.map { item -> BatchVolumeResult in
-                    if item.status == .succeeded, let disk = self.disks.first(where: { $0.uuid == item.uuid }), !disk.isStateConfirmed {
-                        return BatchVolumeResult(uuid: item.uuid, volumeName: item.volumeName, status: .failed,
-                            message: "操作已结束，状态未确认：" + (disk.queryFailureMessage ?? "请刷新重试"), operationResult: item.operationResult)
+                    guard item.status == .succeeded else { return item }
+                    let reason: String
+                    if let disk = self.disks.first(where: { $0.uuid == item.uuid }) {
+                        if disk.isStateConfirmed {
+                            guard let mismatch = operation.verificationFailure(actual: disk, targetMountPoint: disk.mountPoint) else { return item }
+                            reason = "最终刷新时状态已变化：" + mismatch
+                        } else {
+                            reason = "操作已结束，状态未确认：" + (disk.queryFailureMessage ?? "请刷新重试")
+                        }
+                    } else {
+                        reason = "最终刷新时已找不到卷配置"
                     }
-                    return item
+                    return BatchVolumeResult(uuid: item.uuid, volumeName: item.volumeName, status: .failed,
+                        message: reason, operationResult: item.operationResult)
                 }
                 let result = BatchOperationResult(operation: operation, items: verifiedResults, refreshError: self.refreshError)
                 self.batchResult = result
@@ -362,7 +375,7 @@ class DiskManager: ObservableObject {
                 }
                 self.startOperation(uuid: target.uuid, operation: operation, batchStep: admissions[target.uuid]) { outcome in
                     results.append(BatchVolumeResult(uuid: target.uuid, volumeName: target.volumeName,
-                        status: outcome.success ? .succeeded : .failed, message: outcome.message, operationResult: outcome))
+                        status: outcome.skipped ? .skipped : (outcome.success ? .succeeded : .failed), message: outcome.message, operationResult: outcome))
                     next(nextIndex)
                 }
                 return
@@ -410,11 +423,12 @@ class DiskManager: ObservableObject {
         DispatchQueue.global().async {
             var outcome: OperationExecution
             if operation == .remount {
-                let unmounted = self.executeStep(.unmount, disk: disk)
+                let unmounted = self.executeStep(.unmount, disk: disk, remounting: true)
                 if unmounted.success {
                     let mounted = self.executeStep(.mount, disk: disk)
                     outcome = mounted
-                    outcome.message = mounted.success ? "重新挂载成功" : "挂载失败：" + mounted.message
+                    outcome.skipped = false // The first step already ran.
+                    outcome.message = mounted.success ? "重新挂载成功" : "卸载成功，挂载失败：" + mounted.message
                 } else {
                     outcome = unmounted
                     outcome.message = "卸载失败：" + unmounted.message
@@ -431,7 +445,7 @@ class DiskManager: ObservableObject {
                 let result = VolumeOperationResult(operation: operation, commandSucceeded: outcome.success,
                     commandMessage: outcome.message, queryState: verified.queryState, commandOutcome: outcome.commandOutcome,
                     authorizationDenied: outcome.authorizationDenied,
-                    verificationFailure: verificationFailure)
+                    verificationFailure: verificationFailure, skipped: outcome.skipped)
                 self.operationResults[uuid] = result
                 self.configurationRevision += 1
                 self.operatingUUIDs.remove(uuid)
@@ -449,6 +463,10 @@ class DiskManager: ObservableObject {
         func poll() {
             self.queryDiskInfo(disks: [disk]) { queried in
                 var actual = queried[0]
+                if actual.isStateConfirmed && (actual.device != disk.device || actual.fileSystemType != disk.fileSystemType) {
+                    actual = disk
+                    actual.queryState = .unconfirmed(reason: "设备或文件系统已变化，无法核实原卷状态，请刷新后重试")
+                }
                 guard commandSucceeded,
                       let mismatch = operation.verificationFailure(actual: actual, targetMountPoint: disk.mountPoint) else {
                     completion(actual, nil)
@@ -468,54 +486,60 @@ class DiskManager: ObservableObject {
         poll()
     }
 
-    private func executeStep(_ operation: VolumeOperation, disk: DiskInfo) -> OperationExecution {
-        if let executeOperation = executeOperation {
-            let result = executeOperation(operation, disk)
-            return OperationExecution(success: result.success, message: result.message)
+    // Other processes can edit the configuration while a window is open or a batch is queued.
+    // Match the refresh path's first valid record. Never fall through to a stale duplicate.
+    private func currentConfiguration(for disk: DiskInfo) throws -> String {
+        let changed = MountPoint.Invalid(message: "挂载配置已变化或无法读取，请刷新后重试")
+        guard let content = try? String(contentsOfFile: configPath, encoding: .utf8) else { throw changed }
+        for line in content.components(separatedBy: "\n") {
+            guard let entry = Self.configurationEntry(line), entry.uuid == disk.uuid,
+                  let path = try? MountPoint.normalize(entry.mountPoint) else { continue }
+            guard path.utf8.elementsEqual(disk.mountPoint.utf8) else { throw changed }
+            return entry.mountPoint
         }
-        switch operation {
-        case .mount: return executeMount(uuid: disk.uuid, mountPoint: disk.mountPoint)
-        case .unmount: return executeUnmount(uuid: disk.uuid)
-        case .remount: preconditionFailure("Remount is coordinated as unmount followed by mount")
-        }
+        throw changed
     }
 
-    private func executeMount(uuid: String, mountPoint: String) -> OperationExecution {
-        let resolvedMountPoint: String
-        do { resolvedMountPoint = try MountPoint.normalize(mountPoint) }
-        catch { return OperationExecution(success: false, message: error.localizedDescription) }
-
-        
-        let detail: VolumeDetails
-        do { detail = try VolumeQuery(execute: executeCommand).details(identifier: uuid) }
-        catch let failure as VolumeQueryFailure { return OperationExecution(success: false, message: failure.message) }
-        catch { return OperationExecution(success: false, message: error.localizedDescription) }
-        guard let fileSystem = VolumeFileSystem(name: detail.fileSystemType) else {
-            return OperationExecution(success: false, message: "不支持的文件系统：" + detail.fileSystemType)
-        }
-
-        let fm = FileManager.default
+    private func executeStep(_ operation: VolumeOperation, disk: DiskInfo, remounting: Bool = false) -> OperationExecution {
         do {
-            if !fm.fileExists(atPath: resolvedMountPoint) {
-                try fm.createDirectory(atPath: resolvedMountPoint, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o755])
-                logger.info("创建挂载点目录：\(resolvedMountPoint)")
+            if let executeOperation = executeOperation {
+                _ = try currentConfiguration(for: disk)
+                let result = executeOperation(operation, disk)
+                return OperationExecution(success: result.success, message: result.message)
             }
+            let detail = try VolumeQuery(execute: executeCommand).details(identifier: disk.uuid)
+            guard detail.device == disk.device, let fileSystem = VolumeFileSystem(name: detail.fileSystemType),
+                  fileSystem == disk.fileSystemType.flatMap(VolumeFileSystem.init(name:)) else {
+                return OperationExecution(success: false, message: "设备或文件系统已变化，请刷新后重试")
+            }
+            let configured = try currentConfiguration(for: disk)
+            if operation == .unmount {
+                guard let current = detail.currentMount, LoginMountPoint.equivalent(current, disk.currentMount) else {
+                    return OperationExecution(success: false, message: "实际挂载点已变化，请刷新后重试", skipped: true)
+                }
+            } else if detail.currentMount != nil {
+                return OperationExecution(success: false, message: "卷已挂载，请刷新后重试", skipped: true)
+            }
+            if operation == .mount || remounting {
+                guard let program = fileSystem.mountExecutable, access(program, X_OK) == 0 else {
+                    return OperationExecution(success: false, message: "受限授权不支持此文件系统或系统挂载程序不可用")
+                }
+                let path = try MountPoint.normalize(configured, requireExistingLinks: true, avoidingMount: detail.currentMount)
+                guard path.utf8.elementsEqual(disk.mountPoint.utf8) else {
+                    return OperationExecution(success: false, message: "目标挂载点已变化，请刷新后重试")
+                }
+                let mounts = detail.currentMount.map { [disk.device: $0] } ?? [:]
+                try LoginMountPoint.checkDirectory(path, mounts: mounts, create: true)
+            }
+            let action: MountAccess.Action = remounting ? .remountUnmount : (operation == .mount ? .mount : .unmount)
+            let result = MountAccess.request(action, disk: disk, execute: executeCommand)
+            return operationExecution(result, command: MountPolicy.executable,
+                successMessage: operation == .mount ? "挂载成功！" : "卸载成功！")
+        } catch let failure as VolumeQueryFailure {
+            return OperationExecution(success: false, message: failure.message)
         } catch {
-            return OperationExecution(success: false, message: "无法创建挂载点目录：\(error.localizedDescription)")
+            return OperationExecution(success: false, message: error.localizedDescription)
         }
-        
-        let mountCommand = fileSystem.mountExecutable
-        let result = fileSystem.mount(device: detail.device, target: resolvedMountPoint, execute: executeCommand)
-        return operationExecution(result, command: mountCommand, successMessage: "挂载成功！")
-    }
-
-    private func executeUnmount(uuid: String) -> OperationExecution {
-        let detail: VolumeDetails
-        do { detail = try VolumeQuery(execute: executeCommand).details(identifier: uuid) }
-        catch let failure as VolumeQueryFailure { return OperationExecution(success: false, message: failure.message) }
-        catch { return OperationExecution(success: false, message: error.localizedDescription) }
-        let result = VolumeFileSystem.unmount(device: detail.device, execute: executeCommand)
-        return operationExecution(result, command: Constants.diskUtilPath, successMessage: "卸载成功！")
     }
 
     private func operationExecution(_ result: CommandResult, command: String, successMessage: String) -> OperationExecution {
@@ -637,6 +661,10 @@ class DiskManager: ObservableObject {
     private static func canonicalUUID(_ uuid: String) -> String { uuid.uppercased() }
 
     /// UUID formatting is flexible; the target after the separator retains its actual path bytes.
+    func permissionPolicy() throws -> MountPolicy {
+        try MountPolicy(configuration: String(contentsOfFile: configPath, encoding: .utf8))
+    }
+
     static func configurationEntry(_ rawLine: String) -> (uuid: String, mountPoint: String)? {
         let line = rawLine.hasSuffix("\r") ? String(rawLine.dropLast()) : rawLine
         guard !line.trimmingCharacters(in: .whitespaces).hasPrefix("#"),
@@ -660,4 +688,28 @@ class DiskManager: ObservableObject {
         }
     }
 
+}
+
+// Only the unprivileged app reads the editable configuration when preparing an approval.
+extension MountPolicy {
+    init(configuration: String) throws {
+        let home = try MountPoint.resolvedPath(FileManager.default.homeDirectoryForCurrentUser.path)
+        var targets = [String: String]()
+        for line in configuration.components(separatedBy: "\n") {
+            let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty, !trimmed.hasPrefix("#") else { continue }
+            guard let entry = DiskManager.configurationEntry(line), targets[entry.uuid] == nil else {
+                throw MountPoint.Invalid(message: "配置格式错误或卷 UUID 重复，请检查挂载配置。")
+            }
+            let path = try MountPoint.normalize(entry.mountPoint, requireExistingLinks: true)
+            guard path.utf8.starts(with: (home + "/").utf8), path.utf8.count < MAXPATHLEN,
+                  !path.unicodeScalars.contains(where: CharacterSet.controlCharacters.contains),
+                  !targets.values.contains(where: { LoginMountPoint.equivalent($0, path) }) else {
+                throw MountPoint.Invalid(message: "目标挂载点须为主目录下互不重复的有效子目录。")
+            }
+            targets[entry.uuid] = path
+        }
+        guard !targets.isEmpty else { throw MountPoint.Invalid(message: "请先添加卷及目标挂载点。") }
+        self.init(uid: getuid(), home: home, targets: targets)
+    }
 }

@@ -85,6 +85,24 @@ struct ConfigurationTests {
         expect(!manager.disks[0].needsRemount, "equivalent target and actual paths must not request remount")
         let snapshot = manager.disks
         let contents = try Data(contentsOf: config)
+        let thirdUUID = "32345678-1234-1234-1234-123456789ABC"
+        var invalidPaths = [String]()
+        for (index, separator) in ["\n", "\r", "\r\n"].enumerated() {
+            let unsafe = fixture.appendingPathComponent("Line\(separator)Break")
+            let shortcut = fixture.appendingPathComponent("shortcut-\(index)")
+            try fm.createDirectory(at: unsafe, withIntermediateDirectories: false)
+            try fm.createSymbolicLink(at: shortcut, withDestinationURL: unsafe)
+            invalidPaths.append(contentsOf: [shortcut.path, unsafe.path])
+        }
+        invalidPaths.append(fixture.path + "/Target\0Suffix")
+        for invalid in invalidPaths {
+            let add = manager.addDisk(uuid: thirdUUID, mountPoint: invalid)
+            let edit = manager.updateMountPoint(uuid: uuid, newMountPoint: invalid)
+            expect(!add.success && !edit.success, "adding and editing must reject unrepresentable targets, including resolved links")
+            let unchanged = try Data(contentsOf: config)
+            expect(unchanged == contents && manager.disks == snapshot, "invalid paths must preserve configuration bytes and published state")
+        }
+        print("PASS: line breaks and NUL cannot corrupt the saved configuration")
         try fm.setAttributes([.posixPermissions: 0o500], ofItemAtPath: directory.path)
         let writeFailure = manager.updateMountPoint(uuid: uuid, newMountPoint: "~/Mounted/Write Failure")
         try fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: directory.path)

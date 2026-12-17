@@ -10,19 +10,21 @@ private func waitUntil(_ message: String, _ predicate: () -> Bool) {
 }
 
 // Synthetic schema example for compatibility with both the old field query and shared plist query.
-private func metadata(arguments: [String], uuid: String, fileSystem: String) -> Data {
+private func metadata(arguments: [String], uuid: String, fileSystem: String, current: String? = nil) -> Data {
     if arguments.contains("-plist") {
-        return try! PropertyListSerialization.data(fromPropertyList: [
+        var info: [String: Any] = [
             "DeviceIdentifier": "disk99s1", "VolumeUUID": uuid, "VolumeName": "Operation Test",
             "FilesystemType": fileSystem, "FilesystemName": fileSystem,
             "Internal": false, "Whole": false, "TotalSize": 1024
-        ], format: .xml, options: 0)
+        ]
+        info["MountPoint"] = current
+        return try! PropertyListSerialization.data(fromPropertyList: info, format: .xml, options: 0)
     }
     return Data("Device Identifier: disk99s1\nFile System Personality: \(fileSystem)\n".utf8)
 }
 
 private func exercise(config: URL, uuid: String, target: URL, operation: VolumeOperation,
-                      fileSystem: String = "NTFS", commandResults: [CommandResult],
+                      fileSystem: String = "exFAT", commandResults: [CommandResult],
                       mountedAfter: Bool, verificationFails: Bool = false, verifiedMountPoint: String? = nil)
     -> (result: VolumeOperationResult, calls: [[String]], deadlines: [TimeInterval], disk: DiskInfo) {
     var actualMounted = operation != .mount
@@ -34,11 +36,11 @@ private func exercise(config: URL, uuid: String, target: URL, operation: VolumeO
         result.device = "disk99s1"
         result.fileSystemType = fileSystem
         result.isMounted = actualMounted
-        result.currentMount = actualMounted ? (verifiedMountPoint ?? target.path) : ""
+        result.currentMount = actualMounted ? (calls.isEmpty ? "/Volumes/Original" : verifiedMountPoint ?? target.path) : ""
         return result
     }, executeCommand: { executable, arguments, deadline in
         if executable == Constants.diskUtilPath {
-            return CommandResult(outcome: .exited(0), stdout: metadata(arguments: arguments, uuid: uuid, fileSystem: fileSystem))
+            return CommandResult(outcome: .exited(0), stdout: metadata(arguments: arguments, uuid: uuid, fileSystem: fileSystem, current: actualMounted ? "/Volumes/Original" : nil))
         }
         expect(executable == "/usr/bin/sudo", "disk operation must retain sudo execution")
         expect(calls.count < commandResults.count, "operation must not retry unexpectedly")
@@ -76,13 +78,13 @@ struct OperationCommandTests {
         let manager = DiskManager(configURL: config, queryDisk: { disk in
             var result = disk
             result.device = "disk99s1"
-            result.fileSystemType = "NTFS"
+            result.fileSystemType = "exFAT"
             result.isMounted = mounted
             result.currentMount = mounted ? target.path : ""
             return result
         }, executeCommand: { executable, arguments, timeout in
             if executable == Constants.diskUtilPath {
-                return CommandResult(outcome: .exited(0), stdout: metadata(arguments: arguments, uuid: uuid, fileSystem: "NTFS"))
+                return CommandResult(outcome: .exited(0), stdout: metadata(arguments: arguments, uuid: uuid, fileSystem: "exFAT"))
             }
             expect(executable == "/usr/bin/sudo", "operation must use its existing sudo mechanism")
             sudoCalls.append(arguments)
@@ -98,7 +100,10 @@ struct OperationCommandTests {
         waitUntil("timed-out operation must verify actual state") { outcome != nil }
         expect(outcome?.commandOutcome == .timedOut, "operation must retain typed command timeout separately from state verification")
         expect(outcome?.commandSucceeded == false && manager.disks[0].isMounted && manager.disks[0].isStateConfirmed, "timeout must not be mistaken for an operation that did not happen")
-        expect(sudoCalls == [["-n", Constants.mountNTFSPath, "/dev/disk99s1", target.path]] && deadlines == [15], "NTFS command, argument order and deadline must survive executor migration")
+        func request(_ action: String, _ format: String = "exFAT") -> [[String]] {
+            [["-n", "-k", "--", MountPolicy.executable, action, uuid, "disk99s1", format, target.path]]
+        }
+        expect(sudoCalls == request("mount") && deadlines == [45], "bounded helper command with exact identifiers")
         print("PASS: bounded mount timeout retains exact arguments and verifies actual state")
         let failures: [(CommandResult, String)] = [
             (CommandResult(outcome: .launchFailed("missing executable")), "启动失败"),
@@ -120,7 +125,7 @@ struct OperationCommandTests {
         print("PASS: launch, nonzero, sudo diagnostics and timeout failures preserve causes and verified state")
         let unmounted = exercise(config: config, uuid: uuid, target: target, operation: .unmount,
             commandResults: [CommandResult(outcome: .exited(0))], mountedAfter: false)
-        expect(unmounted.calls == [["-n", Constants.diskUtilPath, "unmount", "/dev/disk99s1"]] && unmounted.deadlines == [10], "selected volume must use volume-scoped unmount without force")
+        expect(unmounted.calls == request("unmount") && unmounted.deadlines == [45], "selected volume must use volume-scoped unmount without force")
         for operation: VolumeOperation in [.mount, .unmount, .remount] {
             let replies = Array(repeating: CommandResult(outcome: .exited(0)), count: operation == .remount ? 2 : 1)
             let unchanged = exercise(config: config, uuid: uuid, target: target, operation: operation,
@@ -144,15 +149,12 @@ struct OperationCommandTests {
             commandResults: [CommandResult(outcome: .exited(0)), CommandResult(outcome: .exited(5), stderr: Data("mount refused".utf8))], mountedAfter: false)
         expect(remounted.calls.count == 2 && remounted.result.commandOutcome == .exited(5) && !remounted.disk.isMounted, "partial remount failure must preserve failing step outcome and verify unmounted state without retry")
         print("PASS: volume-scoped unmount and partial remount use shared execution")
-        let mappings: [(String, [String])] = [
-            ("ExFAT", ["-t", "exfat"]), ("MS-DOS FAT32", ["-t", "msdos"]),
-            ("Journaled HFS+", ["-t", "hfs"]), ("APFS", ["-t", "apfs"])
-        ]
-        for (fileSystem, flags) in mappings {
+        let mappings = [("ExFAT", "exFAT"), ("MS-DOS FAT32", "FAT32"), ("Journaled HFS+", "HFS+"), ("APFS", "APFS")]
+        for (fileSystem, format) in mappings {
             let tested = exercise(config: config, uuid: uuid, target: target, operation: .mount, fileSystem: fileSystem,
                 commandResults: [CommandResult(outcome: .exited(0))], mountedAfter: true)
-            expect(tested.calls == [["-n", "/sbin/mount"] + flags + ["/dev/disk99s1", target.path]], "system mount mapping must match supported filesystem capabilities")
+            expect(tested.calls == request("mount", format), "system mount mapping must match supported filesystem capabilities")
         }
-        print("PASS: supported filesystem commands include explicit APFS and other required type flags")
+        print("PASS: supported filesystems use canonical helper arguments")
     }
 }

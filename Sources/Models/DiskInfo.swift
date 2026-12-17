@@ -55,9 +55,7 @@ struct DiskInfo: Identifiable, Codable, Equatable {
 
     var needsRemount: Bool {
         guard isStateConfirmed, isMounted, !currentMount.isEmpty, currentMount != "-" else { return false }
-        guard let actual = try? MountPoint.resolvedPath(currentMount),
-              let target = try? MountPoint.resolvedPath(mountPoint) else { return true }
-        return actual != target
+        return !LoginMountPoint.equivalent(currentMount, mountPoint)
     }
     
     init(uuid: String, volumeName: String, mountPoint: String, device: String, currentMount: String, isMounted: Bool, usage: String? = nil, isTimeout: Bool = false, fileSystemType: String? = nil, queryState: VolumeQueryState = .confirmed, hasConfirmedInformation: Bool = true) {

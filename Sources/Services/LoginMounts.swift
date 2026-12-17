@@ -88,18 +88,27 @@ extension LoginRun {
             do {
                 try perform(uuid: candidate.uuid) {
                     let uuid = candidate.uuid
-                    guard let (disk, fileSystem, checked) = discovery.preflight(candidate,
+                    guard let (disk, mountExecutable, checked) = discovery.preflight(candidate,
                         isExecutable: isExecutable, report: &report) else { return }
                     var fresh = checked
                     if disk.canUnmount {
-                        if let issue = fileSystem.authorizationIssue(for: disk, execute: execute) {
+                        let check = MountAccess.request(.check, disk: disk, execute: execute)
+                        guard check.success, check.stdout.isEmpty, check.stderr.isEmpty else {
+                            let denied = check.processExited && check.outputComplete &&
+                                PermissionConfiguration.isAuthorizationDenied(check)
+                            var issue = denied ? "挂载免密授权被拒绝" : "无法确认挂载免密授权"
+                            if check.success {
+                                issue += "，预检返回了意外输出"
+                            } else if check.outcome != .exited(0) {
+                                issue += "：" + check.operationFailureMessage
+                            }
                             report.issues.append(LoginIssue(uuid: uuid, message: issue + "；" + disk.loginStatus))
                             return
                         }
-                        // A slow policy lookup may outlive the configuration, device or its original mount.
+                        // The helper approves exact UTF-8 paths, including the spelling of Unicode names.
                         guard let (current, _, latest) = discovery.preflight(disk,
                             isExecutable: isExecutable, report: &report) else { return }
-                        guard current == disk else {
+                        guard current == disk, current.mountPoint.utf8.elementsEqual(disk.mountPoint.utf8) else {
                             report.issues.append(LoginIssue(uuid: uuid, message: "预检期间挂载配置或卷状态已变化；" + current.loginStatus))
                             return
                         }
@@ -111,7 +120,7 @@ extension LoginRun {
                         return
                     }
                     guard !isCancelled() else { return }
-                    let result = discovery.mount(disk, as: fileSystem, execute: execute,
+                    let result = discovery.mount(disk, mountExecutable: mountExecutable, execute: execute,
                         isExecutable: isExecutable, report: &report)
                     report.record(result)
                 }
@@ -125,7 +134,7 @@ extension LoginRun {
 
 private extension LoginVolumeDiscovery {
     func preflight(_ candidate: DiskInfo, isExecutable: (String) -> Bool,
-                   report: inout LoginMountReport) -> (DiskInfo, VolumeFileSystem, LoginInventory)? {
+                   report: inout LoginMountReport) -> (DiskInfo, String, LoginInventory)? {
         let inventory = inspect(rechecking: candidate.device)
         guard !isCancelled() else { return nil }
         report.observe(inventory)
@@ -143,20 +152,24 @@ private extension LoginVolumeDiscovery {
             report.issues.append(LoginIssue(uuid: uuid, message: "设备标识已改变，原卷状态未确认"))
             return nil
         }
-        guard let fileSystem = disk.fileSystemType.flatMap(VolumeFileSystem.init(name:)),
-              isExecutable(fileSystem.mountExecutable) else {
+        guard let mountExecutable = disk.fileSystemType.flatMap(VolumeFileSystem.init(name:))?.mountExecutable else {
+            let format = disk.fileSystemType ?? "未知文件系统"
+            report.issues.append(LoginIssue(uuid: uuid, message: "受限挂载助手不支持挂载 \(format)；" + disk.loginStatus))
+            return nil
+        }
+        guard isExecutable(mountExecutable) else {
             report.issues.append(LoginIssue(uuid: uuid, message: "挂载程序不可用；" + disk.loginStatus))
             return nil
         }
-        return (disk, fileSystem, fresh)
+        return (disk, mountExecutable, fresh)
     }
 
     // Once the first command starts, finish this volume even if the setting changes.
-    func mount(_ disk: DiskInfo, as fileSystem: VolumeFileSystem, execute: CommandExecuting,
+    func mount(_ disk: DiskInfo, mountExecutable: String, execute: CommandExecuting,
                isExecutable: (String) -> Bool, report: inout LoginMountReport) -> LoginVolumeResult {
         var unmountOutcome: CommandOutcome?
         if disk.canUnmount {
-            let unmount = VolumeFileSystem.unmount(device: disk.device, execute: execute)
+            let unmount = MountAccess.request(.remountUnmount, disk: disk, execute: execute)
             unmountOutcome = unmount.outcome
             func stopped(_ reason: String) -> LoginVolumeResult {
                 let actual = readState(of: disk)
@@ -177,16 +190,16 @@ private extension LoginVolumeDiscovery {
                 return stopped(issue.message)
             }
             if fresh.skipped[disk.uuid] == .internalVolume { return stopped("已识别为内置卷") }
-            guard fresh.targets.contains(where: { $0.uuid == disk.uuid && $0.path == disk.mountPoint })
+            guard fresh.targets.contains(where: { $0.uuid == disk.uuid && $0.path.utf8.elementsEqual(disk.mountPoint.utf8) })
                 else { return stopped("挂载配置已变化或无法读取") }
             guard let current = fresh.candidates.first(where: { $0.uuid == disk.uuid }),
                   current.device == disk.device, current.fileSystemType == disk.fileSystemType, current.canMount
                 else { return stopped("无法确认原设备、文件系统及卸载状态") }
-            guard isExecutable(fileSystem.mountExecutable) else { return stopped("挂载程序不可用") }
+            guard isExecutable(mountExecutable) else { return stopped("挂载程序不可用") }
             do { try fresh.prepareTarget(for: current) }
             catch { return stopped(error.localizedDescription) }
         }
-        let command = fileSystem.mount(device: disk.device, target: disk.mountPoint, execute: execute)
+        let command = MountAccess.request(.mount, disk: disk, execute: execute)
         return verifyMount(of: disk, command: command, unmountOutcome: unmountOutcome)
     }
 
@@ -233,41 +246,5 @@ private extension LoginVolumeDiscovery {
             verificationFailure: mismatch)
         return LoginVolumeResult(actual: actual, operation: result, unmountOutcome: unmountOutcome,
             mountOutcome: command.outcome)
-    }
-}
-
-private extension VolumeFileSystem {
-    func authorizationIssue(for disk: DiskInfo, execute: CommandExecuting) -> String? {
-        let argv = [mountExecutable] + mountArguments(device: disk.device, target: disk.mountPoint)
-        // With a specific command, -ll queries policy without running it and -k ignores cached credentials.
-        // This cannot guarantee later policy, PAM or driver success. Never run -k by itself.
-        let check = execute("/usr/bin/sudo", ["-n", "-k", "-ll", "--"] + argv, 15)
-        let unknown = "无法确认挂载免密授权"
-        let command = argv.joined(separator: " ")
-        // listpw applies to the policy query itself. A password prompt here says nothing about mounting.
-        guard check.processExited, check.outputComplete else { return unknown }
-        if check.outcome == .exited(1), check.stdout.isEmpty,
-           let error = String(data: check.stderr, encoding: .utf8),
-           error.contains(" is not in the sudoers file.") || error.contains(" is not allowed to run sudo on ") ||
-           error.contains(" may not run sudo on ") || error.contains(" is not allowed to execute '\(command)' as ") {
-            return "挂载免密授权被拒绝"
-        }
-        // Require the exact command plus explicit EXEC and NOPASSWD. Older or localized replies
-        // without this long-form sudoers entry leave the current mount in place.
-        guard check.success, check.stderr.isEmpty, let output = String(data: check.stdout, encoding: .utf8) else {
-            return unknown
-        }
-        let fields = output.components(separatedBy: "\n")
-        guard fields.count == 7, fields[6].isEmpty,
-              fields[0].hasPrefix("Sudoers entry: /"),
-              ["    RunAsUsers: ALL", "    RunAsUsers: root"].contains(fields[1]),
-              fields[3] == "    Commands:", fields[4] == "\t" + mountExecutable,
-              fields[5].utf8.elementsEqual(("    Matched: " + command).utf8) else { return unknown }
-        switch fields[2] {
-        case "    Options: !noexec, !authenticate": return nil
-        case "    Options: !noexec, authenticate", "    Options: authenticate": return "挂载命令要求认证，未获免密授权"
-        case "    Options: noexec, !authenticate": return "挂载权限禁止执行辅助程序"
-        default: return unknown
-        }
     }
 }

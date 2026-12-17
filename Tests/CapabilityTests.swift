@@ -57,8 +57,8 @@ struct CapabilityTests {
         expect(!filesystemOnly.authorizationDenied && manager.authorizationFailures.isEmpty, "an unrelated exit1 must not create an authorization warning")
         mode = 0
         let denied = mount()
-        expect(denied.authorizationDenied && manager.authorizationFailures["/sbin/mount"] != nil, "recognized sudo denial must replace unconditional availability with runtime failure")
-        expect(commands[0] == ["-n", "/sbin/mount", "-t", "apfs", "/dev/disk99s1s2", target.path], "valid nested volume device must use explicit APFS mapping")
+        expect(denied.authorizationDenied && manager.authorizationFailures[MountPolicy.executable] != nil, "recognized sudo denial must replace unconditional availability with runtime failure")
+        expect(commands[0] == ["-n", "-k", "--", MountPolicy.executable, "mount", uuid, "disk99s1s2", "APFS", target.path], "valid nested volume device must use explicit APFS mapping")
         mode = 1
         let filesystemFailure = mount()
         expect(!filesystemFailure.authorizationDenied, "exit1 filesystem errors are not sudo authorization failures")
