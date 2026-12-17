@@ -45,7 +45,7 @@ struct SimpleNTFSApp: App {
 class AppDelegate: NSObject, NSApplicationDelegate {
     let login = LoginPreferences()
     let volumes = DiskManager()
-    let permissions = PermissionSetup()
+    let permissions = PermissionSetup(helperSHA256: BundledHelper.sha256)
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
         let deferred = login.deferTerminationIfNeeded { sender.reply(toApplicationShouldTerminate: true) }
