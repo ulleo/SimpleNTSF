@@ -1,46 +1,68 @@
 import SwiftUI
 
-// MARK: - Disk List Item
-
 struct DiskListItem: View {
     let disk: DiscoveredVolume
     let isSelected: Bool
     let onSelect: (String) -> Void
-    
+
+    @State private var isHovered = false
+
+    private var details: String {
+        [disk.device, disk.fileSystemType, disk.size]
+            .compactMap { $0 }
+            .filter { !$0.isEmpty }
+            .joined(separator: " · ")
+    }
+
     var body: some View {
-        HStack {
-            VStack(alignment: .leading, spacing: 4) {
-                HStack(spacing: 6) {
-                    Text(disk.device + " - " + disk.volumeName)
-                        .font(.system(.body, design: .monospaced))
-                    if let fsType = disk.fileSystemType {
-                        Text(fsType)
+        Button {
+            onSelect(disk.currentMount ?? "")
+        } label: {
+            HStack(spacing: 10) {
+                Image(systemName: "externaldrive.fill")
+                    .font(.title3)
+                    .foregroundColor(isSelected ? .blue : .secondary)
+                    .accessibilityHidden(true)
+
+                VStack(alignment: .leading, spacing: 3) {
+                    HStack(spacing: 8) {
+                        Text(disk.volumeName.isEmpty ? "未命名卷" : disk.volumeName)
+                            .font(.body.weight(.medium))
+                            .truncationMode(.middle)
+                            .help(disk.volumeName)
+                        Text(details)
                             .font(.caption)
-                            .padding(.horizontal, 6)
-                            .padding(.vertical, 2)
-                            .background(Color.purple.opacity(0.1))
-                            .cornerRadius(4)
+                            .foregroundColor(.secondary)
+                            .fixedSize()
                     }
-                    if disk.isAdded { Text("✅ 已添加").font(.caption).foregroundColor(.green) }
+                    Text("UUID \(disk.uuid)")
+                        .font(.system(.caption, design: .monospaced))
+                        .foregroundColor(.secondary)
+                        .truncationMode(.middle)
                 }
-                Text("UUID: " + disk.uuid)
-                    .font(.caption).foregroundColor(.secondary)
+                .lineLimit(1)
+                .frame(maxWidth: .infinity, alignment: .leading)
+
+                if disk.isAdded {
+                    Text("已添加")
+                        .font(.caption)
+                        .foregroundColor(.secondary)
+                        .fixedSize()
+                } else {
+                    Image(systemName: isSelected ? "checkmark.circle.fill" : "circle")
+                        .font(.title3)
+                        .foregroundColor(isSelected || isHovered ? .blue : .secondary)
+                        .accessibilityHidden(true)
+                }
             }
-            Spacer()
-            Text(disk.size)
-                .font(.caption).foregroundColor(.secondary)
+            .padding(.horizontal, 12)
+            .frame(height: 50)
+            .background(Color.blue.opacity(isSelected ? 0.12 : (isHovered && !disk.isAdded ? 0.05 : 0)))
+            .contentShape(Rectangle())
         }
-        .padding(8)
-        .background(
-            RoundedRectangle(cornerRadius: 6)
-                .strokeBorder(disk.isAdded ? Color.green : (isSelected ? Color.blue : Color.gray), lineWidth: 1)
-                .background(
-                    RoundedRectangle(cornerRadius: 6)
-                        .fill(disk.isAdded ? Color.green.opacity(0.05) : (isSelected ? Color.blue.opacity(0.1) : Color.clear))
-                )
-        )
-        .opacity(disk.isAdded ? 0.6 : 1.0)
-        .contentShape(Rectangle())
-        .onTapGesture { onSelect(disk.currentMount ?? "") }
+        .buttonStyle(.plain)
+        .disabled(disk.isAdded)
+        .onHover { isHovered = $0 }
+        .accessibilityAddTraits(isSelected ? .isSelected : [])
     }
 }

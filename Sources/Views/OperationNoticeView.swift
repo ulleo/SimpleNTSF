@@ -6,7 +6,7 @@ struct OperationNotice: Identifiable {
     let isError: Bool
 }
 
-/// Nonmodal feedback; detailed operation results remain on each volume row.
+/// Nonmodal feedback; detailed operation results remain in the volume details.
 struct OperationNoticeView: View {
     let notice: OperationNotice
     let onDismiss: () -> Void

@@ -1,9 +1,4 @@
 import SwiftUI
-import os.log
-
-private let logger = Logger(subsystem: "com.simplentfs.app", category: "AddDiskSheet")
-
-// MARK: - Add Disk Sheet
 
 struct AddDiskSheet: View {
     @Binding var uuid: String
@@ -11,103 +6,126 @@ struct AddDiskSheet: View {
     let onSave: () -> (success: Bool, message: String)
     let onCancel: () -> Void
     let addedUUIDs: Set<String>
-    
+
     @State private var discoveredVolumes: [DiscoveredVolume] = []
     @State private var selectedDiskID: String?
+    @State private var suggestedTarget = ""
     @State private var isLoading = true
-    @State private var showManualEntry = false
     @State private var isSelecting = false
-    @State private var showError = false
-    @State private var errorMessage = ""
-    @State private var currentMountHint = ""
     @State private var scanIssues: [String] = []
-    
+    @FocusState private var enteringUUID: Bool
+
     var body: some View {
-        VStack(spacing: 20) {
-            Text("➕ 新增卷").font(.title2.bold())
-            
-            if isLoading {
-                ProgressView("正在扫描卷...").padding()
-            } else if discoveredVolumes.isEmpty {
-                VStack(spacing: 10) {
-                    Text(scanIssues.isEmpty ? "⚠️ 未检测到外置卷" : "⚠️ 扫描未完整完成").foregroundColor(.orange)
-                    Text("请确保硬盘已连接，或点击「手动输入 UUID」").font(.caption).foregroundColor(.secondary)
-                    Button("手动输入 UUID", action: { showManualEntry = true }).buttonStyle(.bordered)
-                }.padding()
-            } else {
-                VStack(alignment: .leading, spacing: 10) {
-                    Text("选择要挂载的卷：").font(.caption)
-                    ScrollView {
-                        LazyVStack(spacing: 5) {
-                            ForEach(discoveredVolumes) { disk in
-                                DiskListItem(disk: disk, isSelected: selectedDiskID == disk.id, onSelect: { currentMount in
-                                    guard !isSelecting && !disk.isAdded else { return }
-                                    isSelecting = true
-                                    selectedDiskID = disk.id
-                                    uuid = disk.uuid
-                                    mountPoint = currentMount
-                                    currentMountHint = currentMount.isEmpty ? "" : "（当前：\(currentMount)）"
-                                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) { isSelecting = false }
-                                })
-                            }
-                        }
-                    }.frame(height: 150)
-                    Button("手动输入 UUID", action: { showManualEntry = true }).font(.caption).buttonStyle(.borderless)
+        MountConfigurationSheet(
+            title: "添加卷", symbol: "externaldrive.badge.plus",
+            mountPoint: $mountPoint,
+            actualMountPoint: discoveredVolumes.first { $0.id == selectedDiskID }?.currentMount,
+            canSave: !uuid.isEmpty,
+            onSave: onSave, onCancel: onCancel
+        ) {
+            VStack(alignment: .leading, spacing: 8) {
+                HStack {
+                    Text("外置卷").font(.headline)
+                    Spacer()
+                    Button(action: loadVolumes) {
+                        Label("重新扫描", systemImage: "arrow.clockwise")
+                    }
+                    .buttonStyle(.link)
+                    .disabled(isLoading)
                 }
-            }
-            
-            if !scanIssues.isEmpty {
-                ScrollView {
-                    Text(scanIssues.joined(separator: "\n"))
-                        .font(.caption).foregroundColor(.orange)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                }.frame(maxHeight: 70)
-                Button("重新扫描", action: loadVolumes).disabled(isLoading)
+
+                volumeList
+                    .frame(maxWidth: .infinity)
+                    .frame(height: 152)
+                    .background(Color(nsColor: .textBackgroundColor))
+                    .clipShape(RoundedRectangle(cornerRadius: 9))
+                    .overlay(RoundedRectangle(cornerRadius: 9).strokeBorder(Color.primary.opacity(0.1)))
+
+                if !scanIssues.isEmpty {
+                    HStack(alignment: .top, spacing: 6) {
+                        Image(systemName: "exclamationmark.triangle.fill").foregroundColor(.orange)
+                        ScrollView {
+                            Text(scanIssues.joined(separator: "\n"))
+                                .font(.callout)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .textSelection(.enabled)
+                        }
+                        .frame(maxHeight: 52)
+                    }
+                }
+                if !isLoading && (discoveredVolumes.isEmpty || !scanIssues.isEmpty) {
+                    Text("如果 macOS 询问是否允许访问可移除宗卷，请先核对应用名称。已拒绝访问时，可在「设置与权限」查看指引。")
+                        .font(.caption)
+                        .foregroundColor(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
             }
 
-            if showManualEntry || (selectedDiskID != nil) {
-                Divider()
-                VStack(alignment: .leading, spacing: 8) {
-                    Text("卷 UUID：").font(.caption)
-                    TextField("如：E0719CA3-71B2-12E0-A9E0-12B4EA12B4C2", text: $uuid).textFieldStyle(.roundedBorder)
-                    HStack {
-                        Text("目标挂载点：").font(.caption)
-                        if !currentMountHint.isEmpty { Text(currentMountHint).font(.caption).foregroundColor(.blue) }
+            VStack(alignment: .leading, spacing: 6) {
+                HStack {
+                    Text("卷 UUID").font(.headline)
+                    Spacer()
+                    Button {
+                        enteringUUID = true
+                    } label: {
+                        Label("手动输入 UUID", systemImage: "keyboard")
                     }
-                    TextField("如：~/Mounted/ntfs1", text: $mountPoint).textFieldStyle(.roundedBorder)
+                    .buttonStyle(.link)
                 }
-            } else {
-                VStack(spacing: 8) {
-                    Text("⬆️ 请从上方列表选择一个卷").font(.caption).foregroundColor(.orange)
-                    Text("或点击「手动输入 UUID」").font(.caption).foregroundColor(.secondary)
-                }.padding(.vertical, 10)
-            }
-            
-            HStack {
-                Button("取消", action: onCancel).buttonStyle(.bordered)
-                Spacer()
-                Button(action: {
-                    guard !uuid.isEmpty && !mountPoint.isEmpty else {
-                        errorMessage = uuid.isEmpty ? "请选择卷或填写 UUID" : "请填写目标挂载点"
-                        showError = true
-                        return
+                TextField("例如 E0719CA3-71B2-12E0-A9E0-12B4EA12B4C2", text: $uuid)
+                    .font(.system(.body, design: .monospaced))
+                    .textFieldStyle(.roundedBorder)
+                    .controlSize(.large)
+                    .accessibilityLabel("卷 UUID")
+                    .help("终端示例：diskutil info /dev/disk4s2 | grep \"Volume UUID\"。请将 disk4s2 替换为卷的设备名。")
+                    .focused($enteringUUID)
+                    .onChange(of: uuid) { value in
+                        if value.uppercased() != selectedDiskID { selectedDiskID = nil }
                     }
-                    let result = onSave()
-                    if !result.success {
-                        errorMessage = result.message
-                        showError = true
-                    }
-                }) {
-                    HStack { Image(systemName: "disk"); Text("保存") }
-                }.buttonStyle(.borderedProminent)
             }
-            .alert("提示", isPresented: $showError) { Button("确定", role: .cancel) {} } message: { Text(errorMessage) }
-            
-            Text("💡 获取 UUID：diskutil info /dev/disk4s2 | grep \"Volume UUID\"").font(.caption2).foregroundColor(.secondary)
         }
-        .padding(30).frame(width: 500).onAppear { loadVolumes() }
+        .onAppear(perform: loadVolumes)
     }
-    
+
+    @ViewBuilder private var volumeList: some View {
+        if isLoading {
+            ProgressView("正在扫描外置卷…")
+                .controlSize(.small)
+        } else if discoveredVolumes.isEmpty {
+            VStack(spacing: 7) {
+                Image(systemName: "externaldrive")
+                    .font(.system(size: 28))
+                    .foregroundColor(.secondary)
+                Text(scanIssues.isEmpty ? "未检测到外置卷" : "未能完成卷扫描")
+                    .font(.headline)
+                Text("请检查设备连接后重新扫描，或手动输入卷 UUID。")
+                    .font(.callout)
+                    .foregroundColor(.secondary)
+            }
+        } else {
+            ScrollView {
+                LazyVStack(spacing: 0) {
+                    ForEach(discoveredVolumes) { disk in
+                        if disk.id != discoveredVolumes.first?.id { Divider() }
+                        DiskListItem(disk: disk, isSelected: selectedDiskID == disk.id) { currentMount in
+                            guard !isSelecting && !disk.isAdded else { return }
+                            isSelecting = true
+                            selectedDiskID = disk.id
+                            uuid = disk.uuid
+                            // A scan can finish after the user has already typed a destination.
+                            // Keep that input and never suggest a system mount under /Volumes.
+                            if mountPoint.isEmpty || mountPoint == suggestedTarget {
+                                suggestedTarget = currentMount.hasPrefix(NSHomeDirectory() + "/") ? currentMount : ""
+                                mountPoint = suggestedTarget
+                            }
+                            DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) { isSelecting = false }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     func loadVolumes() {
         isLoading = true
         scanIssues = []
