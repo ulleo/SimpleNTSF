@@ -9,20 +9,32 @@ extension LoginTask {
         let home = FileManager.default.homeDirectoryForCurrentUser
         let name = agentLabel + ".plist"
         let plist = home.appendingPathComponent("Library/LaunchAgents/" + name)
-        let item: LoginItem
-        // A macOS upgrade can leave the user's previous LaunchAgent installed.
-        if #available(macOS 13.0, *), !FileManager.default.fileExists(atPath: plist.path) {
-            item = AppLoginItem(service: .agent(plistName: name))
-        } else {
-            item = LegacyLoginItem(
-                plist: plist,
-                template: Bundle.main.bundleURL.appendingPathComponent("Contents/Library/LaunchAgents/" + name),
-                executable: Bundle.main.executableURL,
-                command: { CommandRunner().run(executable: $0, arguments: $1, timeout: $2) }
-            )
-        }
+        let item = loginItem(plist: plist,
+            template: Bundle.main.bundleURL.appendingPathComponent("Contents/Library/LaunchAgents/" + name),
+            executable: Bundle.main.executableURL,
+            command: { CommandRunner().run(executable: $0, arguments: $1, timeout: $2) })
         return LoginTask(directory: home.appendingPathComponent(Constants.configDirName),
                          item: item, session: currentSession)
+    }
+
+    static func loginItem(plist: URL, template: URL, executable: URL?, command: @escaping CommandExecuting) -> LoginItem {
+        // Keep managing an existing user agent after an upgrade. SMAppService can reject
+        // local ad hoc builds because it cannot match the process to a signed app bundle.
+        if #available(macOS 13.0, *), !FileManager.default.fileExists(atPath: plist.path),
+           !isAdHocSigned(executable) {
+            return AppLoginItem(service: .agent(plistName: template.lastPathComponent))
+        }
+        return LegacyLoginItem(plist: plist, template: template, executable: executable, command: command)
+    }
+
+    private static func isAdHocSigned(_ executable: URL?) -> Bool {
+        var code: SecStaticCode?
+        var info: CFDictionary?
+        guard let executable,
+              SecStaticCodeCreateWithPath(executable as CFURL, [], &code) == errSecSuccess, let code,
+              SecCodeCopySigningInformation(code, [], &info) == errSecSuccess,
+              let flags = (info as? [String: Any])?[kSecCodeInfoFlags as String] as? NSNumber else { return false }
+        return SecCodeSignatureFlags(rawValue: flags.uint32Value).contains(.adhoc)
     }
 
     private static func currentSession() -> String? {
