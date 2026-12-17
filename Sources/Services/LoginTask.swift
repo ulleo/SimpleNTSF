@@ -6,8 +6,13 @@ enum LoginItemStatus {
 
 protocol LoginItem {
     var status: LoginItemStatus { get }
+    var hasPreviousAgent: () -> Bool { get }
     func register() throws
     func unregister() throws
+}
+
+extension LoginItem {
+    var hasPreviousAgent: () -> Bool { { false } }
 }
 
 struct LoginSetting {
@@ -24,6 +29,13 @@ struct LoginTask {
     let session: () -> String?
 
     private var stateURL: URL { directory.appendingPathComponent("login.plist") }
+
+    private var previousAgentConflict: LoginSetting? {
+        guard item.hasPreviousAgent() else { return nil }
+        // A saved preference from the old version cannot confirm registration of the new agent.
+        let isOn = (try? read().isOn) == true && item.status != .notRegistered
+        return LoginSetting(isOn: isOn, status: .failure("检测到旧版登录项。请先停用旧版登录项，再使用登录后自动挂载。"))
+    }
 
     private func lock(_ name: String, wait: Bool = true) throws -> FileHandle {
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true,
@@ -68,6 +80,7 @@ struct LoginTask {
 
     func setting() -> LoginSetting {
         do {
+            if let conflict = previousAgentConflict { return conflict }
             guard try read().isOn else { return LoginSetting(isOn: false) }
             return try locked {
                 var state = try read()
@@ -77,10 +90,6 @@ struct LoginTask {
                 if status != .enabled, let current = session(), state.session != current {
                     state.session = current
                     try save(state)
-                }
-                do { try (item as? LegacyLoginItem)?.updateRenamedApplication() }
-                catch {
-                    return LoginSetting(isOn: true, status: .failure("登录项未更新。请将 umt 放回原安装目录并检查登录项配置。"))
                 }
                 switch status {
                 case .enabled:
@@ -104,6 +113,7 @@ struct LoginTask {
 
     func setEnabled(_ enabled: Bool) -> LoginSetting {
         do {
+            if enabled, let conflict = previousAgentConflict { return conflict }
             try locked {
                 // Registering an agent can start it immediately. Exclude this session first.
                 try save(State())
@@ -150,7 +160,7 @@ struct LoginTask {
             guard state.isOn, let current = session(), state.session != current else { return nil }
             // Re-approval can launch the agent again without another login.
             state.session = current
-            guard item.status == .enabled else {
+            guard item.status == .enabled, !item.hasPreviousAgent() else {
                 state.run = nil
                 try save(state)
                 return nil

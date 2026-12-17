@@ -2,8 +2,8 @@ import Foundation
 import Security
 import ServiceManagement
 
-// Keep the original launchd identity so an upgrade manages the same login item.
-private let agentLabel = "com.local.simplentfs.login"
+private let agentLabel = Constants.bundleIdentifier + ".login"
+private let previousLabel = "com.local.simplentfs.login"
 
 extension LoginTask {
     static var system: LoginTask {
@@ -19,13 +19,20 @@ extension LoginTask {
     }
 
     static func loginItem(plist: URL, template: URL, executable: URL?, command: @escaping CommandExecuting) -> LoginItem {
-        // Keep managing an existing user agent after an upgrade. SMAppService can reject
+        // The previous agent may still be loaded after its plist has been moved.
+        let previous = plist.deletingLastPathComponent().appendingPathComponent(previousLabel + ".plist")
+        let hasPreviousAgent = {
+            FileManager.default.fileExists(atPath: previous.path) ||
+                command("/bin/launchctl", ["print", "gui/\(getuid())/" + previousLabel], 5).success
+        }
+        // Keep managing an existing umt user agent after an upgrade. SMAppService can reject
         // local ad hoc builds because it cannot match the process to a signed app bundle.
         if #available(macOS 13.0, *), !FileManager.default.fileExists(atPath: plist.path),
            !isAdHocSigned(executable) {
-            return AppLoginItem(service: .agent(plistName: template.lastPathComponent))
+            return AppLoginItem(service: .agent(plistName: template.lastPathComponent), hasPreviousAgent: hasPreviousAgent)
         }
-        return LegacyLoginItem(plist: plist, template: template, executable: executable, command: command)
+        return LegacyLoginItem(plist: plist, template: template, executable: executable, command: command,
+                               hasPreviousAgent: hasPreviousAgent)
     }
 
     private static func isAdHocSigned(_ executable: URL?) -> Bool {
@@ -55,6 +62,7 @@ extension LoginTask {
 @available(macOS 13.0, *)
 private struct AppLoginItem: LoginItem {
     let service: SMAppService
+    let hasPreviousAgent: () -> Bool
 
     var status: LoginItemStatus {
         switch service.status {
@@ -75,6 +83,7 @@ struct LegacyLoginItem: LoginItem {
     let template: URL
     let executable: URL?
     let command: CommandExecuting
+    let hasPreviousAgent: () -> Bool
     private var domain: String { "gui/\(getuid())" }
     private var service: String { domain + "/" + agentLabel }
 
@@ -95,30 +104,6 @@ struct LegacyLoginItem: LoginItem {
         properties.removeValue(forKey: "BundleProgram")
         properties["Program"] = executable.path
         return properties
-    }
-
-    // Only replace our exact old template in the same installation directory. Updating
-    // the file takes effect at the next login without starting or killing a worker now.
-    func updateRenamedApplication() throws {
-        guard FileManager.default.fileExists(atPath: plist.path) else { return }
-        let saved = try PropertyListSerialization.propertyList(from: Data(contentsOf: plist), format: nil)
-        guard let values = saved as? [String: Any], let executable,
-              let path = values["Program"] as? String else { throw CocoaError(.fileReadCorruptFile) }
-        guard path != executable.path else { return }
-        let suffix = "/umt.app/Contents/MacOS/umt"
-        guard executable.path.hasSuffix(suffix),
-              path == String(executable.path.dropLast(suffix.count)) + "/SimpleNTFS.app/Contents/MacOS/SimpleNTFS"
-        else { throw CocoaError(.fileReadInvalidFileName) }
-        let current = try userAgent()
-        var old = current
-        old["Program"] = path
-        old["ProgramArguments"] = ["SimpleNTFS", "--mount-at-login"]
-        old["EnvironmentVariables"] = ["SIMPLENTFS_LOGIN_AGENT": "1"]
-        guard NSDictionary(dictionary: values).isEqual(to: old),
-              try plist.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile == true
-        else { throw CocoaError(.fileReadCorruptFile) }
-        let data = try PropertyListSerialization.data(fromPropertyList: current, format: .xml, options: 0)
-        try data.write(to: plist, options: .atomic)
     }
 
     func register() throws {

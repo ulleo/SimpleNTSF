@@ -123,6 +123,7 @@ private enum PermissionScript {
     static func make(username: String, helper: URL, expectedSHA256: String, policy: MountPolicy?) throws -> String {
         let entry = try PermissionConfiguration.generatedContent(username: username)
         let current = quote(PermissionConfiguration.normalized(entry))
+        let previous = quote(PermissionConfiguration.normalized(PermissionConfiguration.previousHelperRule(username: username)))
         let legacy = PermissionConfiguration.legacyRules(username: username)
             .map { quote(PermissionConfiguration.normalized($0)) }.joined(separator: "|")
         let prepareParent = policy == nil ? """
@@ -133,7 +134,7 @@ private enum PermissionScript {
         """
         let prepare = try policy.map { try stage(helper: helper, expectedSHA256: expectedSHA256, policy: $0, entry: entry) } ?? ""
         let publish = policy == nil ? """
-        [ ! -e "$rule" ] && [ ! -e "$dir" ] || fail '无法核实撤销结果'
+        ! exists "$rule" && ! exists "$dir" && ! exists "$previousRule" && ! exists "$previousDir" || fail '无法核实撤销结果'
         /usr/bin/printf '%s\\n' \(quote(revoked))
         """ : """
         publishing=1
@@ -152,8 +153,15 @@ private enum PermissionScript {
         dir=\(quote(MountPolicy.directory))
         rules=${rule%/*}
         tools=${dir%/*}
-        # Share the lock with earlier releases that manage the same rule.
-        lock="$rules/.simplentfs.lock"
+        lock="$rules/.umt.lock"
+        previousLock="$rules/.simplentfs.lock"
+        previousRule="$rules/simplentfs"
+        previousDir="$tools/com.local.simplentfs"
+        sourceRule="$rule"
+        sourceDir="$dir"
+        helperName=umtHelper
+        previousLocked=0
+        exists() { [ -e "$1" ] || [ -L "$1" ]; }
         fail() { echo "$1" >&2; exit 1; }
         trusted() {
             [ ! -L "$1" ] || fail '拒绝权限路径中的符号链接'
@@ -196,52 +204,63 @@ private enum PermissionScript {
                     /bin/rm -f "$rule"
                     if [ -d "$dir" ]; then /bin/mv "$dir" "$work/new"; fi
                 fi
-                if [ -n "$work" ] && [ -d "$work/old" ]; then /bin/mv "$work/old" "$dir"; fi
-                if [ -f "$lock/old" ]; then /bin/mv "$lock/old" "$rule"; fi
+                if [ -n "$work" ] && [ -d "$work/old" ]; then /bin/mv "$work/old" "$sourceDir"; fi
+                if [ -f "$lock/old" ]; then /bin/mv "$lock/old" "$sourceRule"; fi
             fi
             if [ -n "$work" ]; then
                 for item in "$work/new" "$work/old"; do
                     if [ -d "$item" ]; then
-                        /bin/rm -f "$item/SimpleNTFSHelper" "$item/mounts.json"
+                        /bin/rm -f "$item/umtHelper" "$item/$helperName" "$item/mounts.json"
                         /bin/rmdir "$item"
                     fi
                 done
                 /bin/rmdir "$work"
             fi
             /bin/rm -f "$lock/new" "$lock/old"
+            if [ "$previousLocked" = 1 ]; then /bin/rmdir "$previousLock"; fi
             /bin/rmdir "$lock"
             exit "$result"
         }
         trap finish EXIT
         trap 'exit 1' HUP INT TERM
+        # 迁移期间与旧安装器互斥。两个位置同时有文件时不推断应保留哪份授权。
+        /bin/mkdir "$previousLock" || fail '旧版正在更改权限，请稍后重试'
+        previousLocked=1
+        if exists "$previousRule" || exists "$previousDir"; then
+            if exists "$rule" || exists "$dir"; then fail '新旧授权同时存在，请管理员检查'; fi
+            sourceRule="$previousRule"
+            sourceDir="$previousDir"
+            helperName=SimpleNTFSHelper
+        fi
         kind=missing
-        if [ -L "$rule" ] || [ -e "$rule" ]; then
-            file "$rule" 440
-            [ "$(/usr/bin/stat -f '%z' "$rule")" -le 4096 ] || fail '专用权限文件过大'
-            /usr/bin/tr -d '\\000' < "$rule" | /usr/bin/cmp -s - "$rule" || fail '权限文件含无效字符'
-            line=$(/usr/bin/awk 'NF { $1=$1; print }' "$rule" | /usr/bin/sed -E 's/ *([=(),:]) */\\1/g')
+        if exists "$sourceRule"; then
+            file "$sourceRule" 440
+            [ "$(/usr/bin/stat -f '%z' "$sourceRule")" -le 4096 ] || fail '专用权限文件过大'
+            /usr/bin/tr -d '\\000' < "$sourceRule" | /usr/bin/cmp -s - "$sourceRule" || fail '权限文件含无效字符'
+            line=$(/usr/bin/awk 'NF { $1=$1; print }' "$sourceRule" | /usr/bin/sed -E 's/ *([=(),:]) */\\1/g')
             case "$line" in
-                \(current)) kind=current ;;
-                \(legacy)) kind=legacy ;;
+                \(current)) [ "$sourceRule" = "$rule" ] || fail '授权文件位置不符'; kind=current ;;
+                \(previous)) [ "$sourceRule" = "$previousRule" ] || fail '旧版授权文件位置不符'; kind=current ;;
+                \(legacy)) [ "$sourceRule" = "$previousRule" ] || fail '旧版授权文件位置不符'; kind=legacy ;;
                 *) fail '专用权限文件含其他用户或自定义规则，已保留原配置' ;;
             esac
         fi
         if [ "$kind" = current ]; then
-            helper_directory "$dir"
-            file "$dir/SimpleNTFSHelper" 755
-            file "$dir/mounts.json" 600
-            [ "$(/usr/bin/plutil -extract uid raw -expect integer -o - "$dir/mounts.json")" = '\(getuid())' ] || fail '已有策略不属于当前用户'
-            for item in "$dir"/* "$dir"/.[!.]* "$dir"/..?*; do
-                case "$item" in "$dir/SimpleNTFSHelper"|"$dir/mounts.json") continue ;; esac
+            helper_directory "$sourceDir"
+            file "$sourceDir/$helperName" 755
+            file "$sourceDir/mounts.json" 600
+            [ "$(/usr/bin/plutil -extract uid raw -expect integer -o - "$sourceDir/mounts.json")" = '\(getuid())' ] || fail '已有策略不属于当前用户'
+            for item in "$sourceDir"/* "$sourceDir"/.[!.]* "$sourceDir"/..?*; do
+                case "$item" in "$sourceDir/$helperName"|"$sourceDir/mounts.json") continue ;; esac
                 [ ! -e "$item" ] && [ ! -L "$item" ] || fail '助手目录包含未知文件'
             done
-        elif [ -L "$dir" ] || [ -e "$dir" ]; then
+        elif exists "$sourceDir"; then
             fail '存在无法核实归属的助手目录'
         fi
         if [ -d "$tools" ]; then work=$(/usr/bin/mktemp -d "$tools/.umt.XXXXXX"); fi
         \(prepare)
-        if [ -f "$rule" ]; then /bin/mv "$rule" "$lock/old"; fi
-        if [ -d "$dir" ]; then /bin/mv "$dir" "$work/old"; fi
+        if [ -f "$sourceRule" ]; then /bin/mv "$sourceRule" "$lock/old"; fi
+        if [ -d "$sourceDir" ]; then /bin/mv "$sourceDir" "$work/old"; fi
         \(publish)
         """
     }
@@ -266,10 +285,10 @@ private enum PermissionScript {
         }
         verify_install() {
             helper_directory "$1"
-            file "$1/SimpleNTFSHelper" 755
+            file "$1/umtHelper" 755
             file "$1/mounts.json" 600
             file "$2" 440
-            digest "$1/SimpleNTFSHelper" '\(expectedSHA256)'
+            digest "$1/umtHelper" '\(expectedSHA256)'
             digest "$1/mounts.json" '\(digest(json))'
             digest "$2" '\(digest(Data(entry.utf8)))'
             /usr/sbin/visudo -cf "$2" >/dev/null
@@ -279,11 +298,11 @@ private enum PermissionScript {
         # Read the user-controlled source only as the invoking user, with bounded output.
         /usr/bin/sudo -n -u '#\(policy.uid)' -- /bin/sh -c '
             [ ! -L "$1" ] && [ -f "$1" ] && exec /usr/bin/head -c "$2" "$1"
-        ' sh \(quote(helper.path)) \(bytes.count + 1) > "$new/SimpleNTFSHelper"
+        ' sh \(quote(helper.path)) \(bytes.count + 1) > "$new/umtHelper"
         /usr/bin/printf '%s' '\(json.base64EncodedString())' | /usr/bin/base64 -D > "$new/mounts.json"
         /usr/bin/printf '%s\\n' \(quote(String(entry.dropLast()))) > "$lock/new"
-        /usr/sbin/chown root:wheel "$new" "$new/SimpleNTFSHelper" "$new/mounts.json" "$lock/new"
-        /bin/chmod 755 "$new" "$new/SimpleNTFSHelper"
+        /usr/sbin/chown root:wheel "$new" "$new/umtHelper" "$new/mounts.json" "$lock/new"
+        /bin/chmod 755 "$new" "$new/umtHelper"
         /bin/chmod 600 "$new/mounts.json"
         /bin/chmod 440 "$lock/new"
         verify_install "$new" "$lock/new"

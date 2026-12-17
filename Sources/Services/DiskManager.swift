@@ -3,7 +3,7 @@ import os.log
 
 // MARK: - Logger
 
-private let logger = Logger(subsystem: "com.ulleo.umt", category: "DiskManager")
+private let logger = Logger(subsystem: Constants.bundleIdentifier, category: "DiskManager")
 
 private struct OperationExecution {
     var success: Bool

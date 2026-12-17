@@ -6,9 +6,7 @@ enum UMTMain {
     static func main() async {
         let arguments = Array(CommandLine.arguments.dropFirst())
         let opensWindow = LoginTask.opensWindow(arguments: arguments)
-        let environment = ProcessInfo.processInfo.environment
-        let loginAgent = environment["UMT_LOGIN_AGENT"] ?? environment["SIMPLENTFS_LOGIN_AGENT"]
-        let launchedByAgent = getppid() == 1 && loginAgent == "1"
+        let launchedByAgent = getppid() == 1 && ProcessInfo.processInfo.environment["UMT_LOGIN_AGENT"] == "1"
         guard opensWindow || launchedByAgent else { return }
         do {
             try ConfigurationUpgrade.prepare(in: FileManager.default.homeDirectoryForCurrentUser)

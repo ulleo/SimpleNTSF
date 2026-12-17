@@ -17,7 +17,7 @@ enum PermissionConfiguration {
             case .unreadable: return "无法读取权限配置，权限状态未确认"
             case .incomplete(let missing): return "权限配置缺少或不兼容：" + missing.joined(separator: "、")
             case .unsupported: return "无法核实专用权限文件，请管理员检查是否存在其他用户或自定义规则"
-            case .legacy: return "旧版规则允许直接运行磁盘命令，请管理员确认迁移到受限挂载助手或撤销授权"
+            case .legacy: return "检测到旧版授权，请核对挂载配置并由管理员批准迁移，或撤销旧授权"
             case .configured: return "受限挂载助手的权限规则符合预期"
             }
         }
@@ -48,7 +48,24 @@ enum PermissionConfiguration {
         ].map { prefix + $0 }
     }
 
-    static func status(fileURL: URL = URL(fileURLWithPath: Constants.sudoersFilePath), username: String = NSUserName()) -> Status {
+    static func previousHelperRule(username: String) -> String {
+        "\(username) ALL=(root) NOPASSWD: NOSETENV: EXEC: /Library/PrivilegedHelperTools/com.local.simplentfs/SimpleNTFSHelper"
+    }
+
+    static func status(username: String = NSUserName()) -> Status {
+        status(fileURL: URL(fileURLWithPath: Constants.sudoersFilePath),
+               previousURL: URL(fileURLWithPath: "/etc/sudoers.d/simplentfs"), username: username)
+    }
+
+    static func status(fileURL: URL, previousURL: URL, username: String) -> Status {
+        let current = status(fileURL: fileURL, username: username)
+        let previous = status(fileURL: previousURL, username: username)
+        if current == .unreadable || previous == .unreadable { return .unreadable }
+        if previous == .missing { return current == .legacy ? .unsupported : current }
+        return current == .missing && previous == .legacy ? .legacy : .unsupported
+    }
+
+    static func status(fileURL: URL, username: String = NSUserName()) -> Status {
         let descriptor = open(fileURL.path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK)
         guard descriptor >= 0 else { return errno == ENOENT ? .missing : .unreadable }
         let file = FileHandle(fileDescriptor: descriptor, closeOnDealloc: true)
@@ -65,6 +82,7 @@ enum PermissionConfiguration {
         let line = normalized(content)
         if line.isEmpty { return .incomplete(missingCommands: [MountPolicy.executable]) }
         if line == normalized(expected) { return .configured }
+        if line == normalized(previousHelperRule(username: username)) { return .legacy }
         if legacyRules(username: username).map(normalized).contains(line) { return .legacy }
         return .unsupported
     }
