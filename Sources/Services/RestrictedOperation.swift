@@ -6,7 +6,8 @@ enum RestrictedOperation {
     private static let directoryFlags = O_RDONLY | O_DIRECTORY | O_NOFOLLOW_ANY | O_CLOEXEC
 
     static func perform(arguments: [String], policy: MountPolicy, execute: @escaping CommandExecuting) -> CommandResult {
-        guard arguments.count == 5, let action = MountAccess.Action(rawValue: arguments[0]),
+        guard let verb = arguments.first, let action = MountAccess.Action(rawValue: verb),
+              arguments.count == (action.requiresSource ? 6 : 5),
               UUID(uuidString: arguments[1])?.uuidString == arguments[1], validDevice(arguments[2]),
               let format = VolumeFileSystem.allCases.first(where: { $0.displayName == arguments[3] }) else {
             return denied("受限操作参数无效")
@@ -45,6 +46,10 @@ enum RestrictedOperation {
         }
         guard action == .check || (action == .mount ? disk.canMount : disk.canUnmount) else {
             return denied("卷的实际挂载状态已变化")
+        }
+        // Both spellings come from diskutil. Do not follow an arbitrary caller's path as root.
+        if action.requiresSource && !arguments[5].utf8.elementsEqual(disk.currentMount.utf8) {
+            return denied("实际挂载点已变化，请刷新后重试")
         }
         var fd = action == .unmount ? -1 : open(policy.home, directoryFlags)
         defer { if fd >= 0 { close(fd) } }

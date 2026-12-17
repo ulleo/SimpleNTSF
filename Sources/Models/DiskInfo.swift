@@ -45,6 +45,9 @@ struct DiskInfo: Identifiable, Codable, Equatable {
     var isStateConfirmed: Bool { queryState == .confirmed }
     var canMount: Bool { isStateConfirmed && !isMounted }
     var canUnmount: Bool { isStateConfirmed && isMounted }
+    mutating func markCommandStillRunning() {
+        queryState = .unconfirmed(reason: "命令进程退出尚未确认，请稍后刷新核实再操作")
+    }
     var statusMessage: String { isStateConfirmed ? (isMounted ? "已挂载" : "未挂载") : "状态未确认" }
     var queryFailureMessage: String? {
         if case .unconfirmed(let reason) = queryState { return reason }

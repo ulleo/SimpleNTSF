@@ -28,6 +28,7 @@ private func exercise(config: URL, uuid: String, target: URL, operation: VolumeO
                       mountedAfter: Bool, verificationFails: Bool = false, verifiedMountPoint: String? = nil)
     -> (result: VolumeOperationResult, calls: [[String]], deadlines: [TimeInterval], disk: DiskInfo) {
     var actualMounted = operation != .mount
+    var checkedMount = false
     var calls: [[String]] = []
     var deadlines: [TimeInterval] = []
     let manager = DiskManager(configURL: config, queryDisk: { disk in
@@ -43,6 +44,22 @@ private func exercise(config: URL, uuid: String, target: URL, operation: VolumeO
             return CommandResult(outcome: .exited(0), stdout: metadata(arguments: arguments, uuid: uuid, fileSystem: fileSystem, current: actualMounted ? "/Volumes/Original" : nil))
         }
         expect(executable == "/usr/bin/sudo", "disk operation must retain sudo execution")
+        if arguments.contains("-ll") {
+            let mount = [MountPolicy.executable, "mount", uuid, "disk99s1", "exFAT", target.path]
+            expect(operation == .remount && !checkedMount && calls.isEmpty, "only remount needs one check before unmount")
+            expect(arguments == ["-n", "-k", "-ll", "--"] + mount && deadline == 15, "check the exact future mount command")
+            checkedMount = true
+            let listing = """
+            Sudoers entry: /private/etc/sudoers.d/simplentfs
+                RunAsUsers: root
+                Options: !noexec, !setenv, !authenticate
+                Commands:
+            \t\(MountPolicy.executable)
+                Matched: \(mount.joined(separator: " "))
+            """ + "\n"
+            return CommandResult(outcome: .exited(0), stdout: Data(listing.utf8))
+        }
+        expect(operation != .remount || checkedMount, "mount authorization must precede remount")
         expect(calls.count < commandResults.count, "operation must not retry unexpectedly")
         let reply = commandResults[calls.count]
         calls.append(arguments)
@@ -101,7 +118,8 @@ struct OperationCommandTests {
         expect(outcome?.commandOutcome == .timedOut, "operation must retain typed command timeout separately from state verification")
         expect(outcome?.commandSucceeded == false && manager.disks[0].isMounted && manager.disks[0].isStateConfirmed, "timeout must not be mistaken for an operation that did not happen")
         func request(_ action: String, _ format: String = "exFAT") -> [[String]] {
-            [["-n", "-k", "--", MountPolicy.executable, action, uuid, "disk99s1", format, target.path]]
+            let source = action == "mount" ? [] : ["/Volumes/Original"]
+            return [["-n", "-k", "--", MountPolicy.executable, action, uuid, "disk99s1", format, target.path] + source]
         }
         expect(sudoCalls == request("mount") && deadlines == [45], "bounded helper command with exact identifiers")
         print("PASS: bounded mount timeout retains exact arguments and verifies actual state")
@@ -122,6 +140,12 @@ struct OperationCommandTests {
         let uncertain = exercise(config: config, uuid: uuid, target: target, operation: .mount,
             commandResults: [CommandResult(outcome: .timedOut)], mountedAfter: true, verificationFails: true)
         expect(uncertain.result.commandOutcome == .timedOut && !uncertain.disk.isStateConfirmed, "failed timeout verification must remain unknown instead of asserting the mount never happened")
+        let stillRunning = exercise(config: config, uuid: uuid, target: target, operation: .mount,
+            commandResults: [CommandResult(outcome: .timedOut, processExited: false)], mountedAfter: false)
+        expect(stillRunning.result.commandOutcome == .timedOut && !stillRunning.result.processExited &&
+               stillRunning.result.queryState != .confirmed &&
+               !stillRunning.disk.isStateConfirmed && !stillRunning.disk.canMount && !stillRunning.disk.canUnmount,
+               "a snapshot cannot authorize a retry while the timed-out mount may still be running")
         print("PASS: launch, nonzero, sudo diagnostics and timeout failures preserve causes and verified state")
         let unmounted = exercise(config: config, uuid: uuid, target: target, operation: .unmount,
             commandResults: [CommandResult(outcome: .exited(0))], mountedAfter: false)
@@ -147,7 +171,9 @@ struct OperationCommandTests {
         expect(equivalentTarget.result.success, "equivalent normalized mount paths must satisfy verification")
         let remounted = exercise(config: config, uuid: uuid, target: target, operation: .remount,
             commandResults: [CommandResult(outcome: .exited(0)), CommandResult(outcome: .exited(5), stderr: Data("mount refused".utf8))], mountedAfter: false)
-        expect(remounted.calls.count == 2 && remounted.result.commandOutcome == .exited(5) && !remounted.disk.isMounted, "partial remount failure must preserve failing step outcome and verify unmounted state without retry")
+        expect(remounted.calls == request("remount-unmount") + request("mount") && remounted.deadlines == [45, 45],
+               "remount must pin the source only for the unmount step")
+        expect(remounted.result.commandOutcome == .exited(5) && !remounted.disk.isMounted, "partial remount failure must preserve failing step outcome and verify unmounted state without retry")
         print("PASS: volume-scoped unmount and partial remount use shared execution")
         let mappings = [("ExFAT", "exFAT"), ("MS-DOS FAT32", "FAT32"), ("Journaled HFS+", "HFS+"), ("APFS", "APFS")]
         for (fileSystem, format) in mappings {

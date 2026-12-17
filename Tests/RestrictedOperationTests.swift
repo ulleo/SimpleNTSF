@@ -43,7 +43,9 @@ private final class Request {
              arguments: [String]? = nil) -> CommandResult {
         operations = []
         reads = 0
-        return RestrictedOperation.perform(arguments: arguments ?? [action, uuid, device, format, target],
+        let source = devices[device]?["MountPoint"] as? String ?? ""
+        let expected = ["unmount", "remount-unmount"].contains(action) ? [source] : []
+        return RestrictedOperation.perform(arguments: arguments ?? [action, uuid, device, format, target] + expected,
                                            policy: policy ?? self.policy, execute: execute)
     }
 
@@ -75,6 +77,7 @@ struct RestrictedOperationTests {
     static func main() throws {
         try approval()
         try identity()
+        try changedSource()
         try directory()
         try directoryACLs()
         try commands()
@@ -189,6 +192,19 @@ struct RestrictedOperationTests {
         request.reject("check")
         request.reject("mount")
         print("PASS: only empty user-owned directories, no symlinks, occupied paths or privileged creation")
+    }
+
+    static func changedSource() throws {
+        for action in ["unmount", "remount-unmount"] {
+            let request = try Request()
+            request.devices[device]!["MountPoint"] = "/Volumes/Old"
+            request.onRead = { [unowned request] in
+                if request.reads == 2 { request.devices[device]!["MountPoint"] = "/Volumes/Restored" }
+            }
+            request.reject(action)
+            request.reject(action, arguments: [action, uuid, device, "exFAT", request.target])
+        }
+        print("PASS: unmount requires the expected source and stops on a last-minute change")
     }
 
     static func directoryACLs() throws {

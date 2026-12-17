@@ -18,6 +18,8 @@ private final class Fixture {
     var device = "disk90s1"
     var format = "exfat"
     var requests = [[String]]()
+    var authorizationChecks = 0
+    var duringAuthorization: ((String) -> CommandResult)?
     var afterCommand: (() -> Void)?
     var duringQuery: (() -> Void)?
 
@@ -33,7 +35,7 @@ private final class Fixture {
     }
 
     func window() -> DiskManager {
-        let manager = DiskManager(configURL: config, executeCommand: { [self] executable, args, _ in
+        let manager = DiskManager(configURL: config, executeCommand: { [self] executable, args, timeout in
             if executable == Constants.diskUtilPath {
                 duringQuery?()
                 var info: [String: Any] = ["DeviceIdentifier": device, "VolumeUUID": uuid,
@@ -46,6 +48,19 @@ private final class Fixture {
                 return CommandResult(outcome: .exited(0), stdout: Data("header\nfake 2 1 1 50%\n".utf8))
             }
             precondition(executable == "/usr/bin/sudo")
+            if args.contains("-ll") {
+                authorizationChecks += 1
+                precondition(timeout == 15 && requests.isEmpty)
+                let listing = """
+                Sudoers entry: /private/etc/sudoers.d/simplentfs
+                    RunAsUsers: root
+                    Options: !noexec, !setenv, !authenticate
+                    Commands:
+                \t\(MountPolicy.executable)
+                    Matched: \(args.dropFirst(4).joined(separator: " "))
+                """ + "\n"
+                return duringAuthorization?(listing) ?? CommandResult(outcome: .exited(0), stdout: Data(listing.utf8))
+            }
             requests.append(args)
             current = ["unmount", "remount-unmount"].contains(args[4]) ? nil : args.last
             afterCommand?()
@@ -70,6 +85,29 @@ private final class Fixture {
 @main
 struct ManualSafetyTests {
     static func main() throws {
+        for problem in ["denied", "unexpected output", "different target", "configuration changed"] {
+            let f = try Fixture()
+            let manager = f.window()
+            f.duringAuthorization = { [unowned f] listing in
+                switch problem {
+                case "denied": return CommandResult(outcome: .exited(1))
+                case "unexpected output": return CommandResult(outcome: .exited(0), stdout: Data("OK\n".utf8))
+                case "different target":
+                    let wrong = listing.replacingOccurrences(of: f.target.path, with: f.target.path + "2")
+                    return CommandResult(outcome: .exited(0), stdout: Data(wrong.utf8))
+                default:
+                    try! f.save(f.root.appendingPathComponent("new"))
+                    return CommandResult(outcome: .exited(0), stdout: Data(listing.utf8))
+                }
+            }
+            let result = f.perform(.remount, in: manager)
+            let diagnostic = problem == "configuration changed" ? "刷新" : "授权"
+            precondition(!result.success && result.message.contains(diagnostic) && f.authorizationChecks == 1 &&
+                         f.requests.isEmpty && f.current == "/Volumes/Original",
+                         "remount must leave the source mounted after a failed preflight: " + problem)
+        }
+        print("PASS: manual remount checks mount authorization and rechecks configuration before unmounting")
+
         for change in ["delete", "edit", "unreadable"] {
             let f = try Fixture()
             let original = f.window()
@@ -123,7 +161,7 @@ struct ManualSafetyTests {
             }
             let result = f.perform(.remount, in: manager)
             precondition(!result.success && result.message.contains("卸载成功") &&
-                         f.requests == [["-n", "-k", "--", MountPolicy.executable, "remount-unmount", f.uuid, "disk90s1", "exFAT", f.target.path]],
+                         f.requests == [["-n", "-k", "--", MountPolicy.executable, "remount-unmount", f.uuid, "disk90s1", "exFAT", f.target.path, "/Volumes/Original"]],
                          "do not mount a replacement device or use a changed configuration after unmount")
         }
         let switched = try Fixture()

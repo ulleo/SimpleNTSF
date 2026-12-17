@@ -105,6 +105,11 @@ extension LoginRun {
                             report.issues.append(LoginIssue(uuid: uuid, message: issue + "；" + disk.loginStatus))
                             return
                         }
+                        guard !isCancelled() else { return }
+                        guard MountAccess.canMountAfterUnmount(disk, execute: execute) else {
+                            report.issues.append(LoginIssue(uuid: uuid, message: MountAccess.unknownAuthorization + "；" + disk.loginStatus))
+                            return
+                        }
                         // The helper approves exact UTF-8 paths, including the spelling of Unicode names.
                         guard let (current, _, latest) = discovery.preflight(disk,
                             isExecutable: isExecutable, report: &report) else { return }
@@ -176,11 +181,12 @@ private extension LoginVolumeDiscovery {
             let unmount = MountAccess.request(.remountUnmount, disk: disk, execute: execute)
             unmountOutcome = unmount.outcome
             func stopped(_ reason: String) -> LoginVolumeResult {
-                let actual = readState(of: disk)
+                var actual = readState(of: disk)
+                if !unmount.processExited { actual.markCommandStillRunning() }
                 let prefix = unmount.success ? "卸载成功；未执行挂载：" : "卸载失败："
                 let result = VolumeOperationResult(operation: .remount, commandSucceeded: false,
                     commandMessage: prefix + reason, queryState: actual.queryState, commandOutcome: unmount.outcome,
-                    authorizationDenied: PermissionConfiguration.isAuthorizationDenied(unmount))
+                    authorizationDenied: PermissionConfiguration.isAuthorizationDenied(unmount), processExited: unmount.processExited)
                 return LoginVolumeResult(actual: actual, operation: result, unmountOutcome: unmount.outcome, mountOutcome: nil)
             }
             guard unmount.success else { return stopped(unmount.operationFailureMessage) }
@@ -233,6 +239,7 @@ private extension LoginVolumeDiscovery {
             let budget = deadline - now()
             if budget <= 0 && mismatch != nil { break }
             actual = readState(of: disk, timeout: budget)
+            if !command.processExited { actual.markCommandStillRunning() }
             guard command.success, actual.isStateConfirmed else {
                 mismatch = nil
                 break
@@ -247,7 +254,7 @@ private extension LoginVolumeDiscovery {
         let result = VolumeOperationResult(operation: disk.canUnmount ? .remount : .mount, commandSucceeded: command.success,
             commandMessage: command.success ? successMessage : command.operationFailureMessage, queryState: actual.queryState,
             commandOutcome: command.outcome, authorizationDenied: PermissionConfiguration.isAuthorizationDenied(command),
-            verificationFailure: mismatch)
+            verificationFailure: mismatch, processExited: command.processExited)
         return LoginVolumeResult(actual: actual, operation: result, unmountOutcome: unmountOutcome,
             mountOutcome: command.outcome)
     }
