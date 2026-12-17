@@ -21,7 +21,7 @@ private final class VolumeCommands {
         calls.append(key)
         if executable == "/bin/df" {
             expect(arguments == ["-h", "/Volumes/Archive: Work Files"], "usage must use complete actual mount path")
-            return CommandResult(outcome: .exited(0), stdout: Data("Filesystem Size Used Avail Capacity\n/dev/disk99s1 2Gi 1Gi 1Gi 50%\n".utf8))
+            return outputs[key] ?? CommandResult(outcome: .exited(0), stdout: Data("Filesystem Size Used Avail Capacity\n/dev/disk99s1 2Gi 1Gi 1Gi 50%\n".utf8))
         }
         expect(executable == Constants.diskUtilPath, "volume information must use the bounded diskutil adapter")
         return outputs[key] ?? CommandResult(outcome: .exited(1), stderr: Data(("missing fixture " + key).utf8))
@@ -137,6 +137,7 @@ struct VolumeQueryTests {
             fatalError("malformed detail cannot confirm state")
         } catch let failure as VolumeQueryFailure { expect(failure.message.contains("解析"), "malformed details must have an explicit diagnostic") }
         print("PASS: verified absence, incomplete enumeration and malformed output remain distinct")
+        try displayFallback(configured: configured, refreshed: refreshed)
         let concurrent = ConcurrentVolumeCommands()
         let group = DispatchGroup()
         for _ in 0..<12 {
@@ -149,6 +150,7 @@ struct VolumeQueryTests {
         expect(group.wait(timeout: .now() + 3) == .success, "parallel refresh details must finish")
         expect(concurrent.peak <= 4, "volume query processes must remain bounded across concurrent refreshes")
         print("PASS: concurrent refreshes share a bounded process budget")
+        try verificationQueueTimeout()
         commands.outputs["info|-plist|00000000-1234-1234-1234-123456789ABC"] = CommandResult(outcome: .exited(0), stdout: fixture("info-ntfs"))
         do {
             _ = try query.details(identifier: "00000000-1234-1234-1234-123456789ABC")
@@ -157,5 +159,118 @@ struct VolumeQueryTests {
             if case .malformed = failure {} else { fatalError("identity mismatch must be a parse/identity failure") }
         }
         print("PASS: detail lookup rejects mismatched stable volume identity")
+    }
+
+    private static func verificationQueueTimeout() throws {
+        let entered = DispatchSemaphore(value: 0), release = DispatchSemaphore(value: 0)
+        let group = DispatchGroup()
+        for _ in 0..<4 {
+            group.enter()
+            DispatchQueue.global().async {
+                defer { group.leave() }
+                _ = try? VolumeQuery { _, _, _ in
+                    entered.signal()
+                    _ = release.wait(timeout: .now() + 3)
+                    return CommandResult(outcome: .exited(1))
+                }.details(identifier: "disk99s1")
+            }
+        }
+        for _ in 0..<4 { expect(entered.wait(timeout: .now() + 2) == .success, "fill the query slots") }
+        defer {
+            for _ in 0..<4 { release.signal() }
+            expect(group.wait(timeout: .now() + 2) == .success, "release the query slots")
+        }
+        let queued = VolumeQuery(deadline: ProcessInfo.processInfo.systemUptime + 0.05) { _, _, _ in
+            fatalError("a queued query must not launch once its verification budget has elapsed")
+        }
+        do {
+            _ = try queued.details(identifier: "disk99s1")
+            fatalError("a queued verification must respect its deadline")
+        } catch VolumeQueryFailure.timedOut {}
+        print("PASS: waiting for a query slot counts against the verification deadline")
+    }
+
+    private static func displayFallback(configured: DiskInfo, refreshed: DiskInfo) throws {
+        let commands = VolumeCommands()
+        let query = VolumeQuery(execute: commands.run)
+        let lookup = "info|-plist|" + configured.uuid
+        let capacity = "-h|" + refreshed.currentMount
+        let device = "info|-plist|disk99s1"
+        let list = "list|-plist"
+        var absent = configured
+        absent.uuid = "00000000-1234-1234-1234-123456789ABC"
+        let otherLookup = "info|-plist|" + absent.uuid
+        commands.outputs[lookup] = CommandResult(outcome: .exited(1), stderr: Data("lookup failed".utf8))
+        commands.outputs[otherLookup] = CommandResult(outcome: .exited(1), stderr: Data("other lookup failed".utf8))
+        commands.outputs[list] = CommandResult(outcome: .exited(0), stdout: fixture("list-single"))
+        commands.outputs[device] = CommandResult(outcome: .exited(0), stdout: fixture("info-ntfs"))
+
+        func deferred(_ disk: DiskInfo, recent: DiskInfo? = nil) throws -> VolumeQuery.InventoryFallback {
+            do {
+                _ = try query.refresh(disk, for: .display(recent: recent, allowInventory: false))
+                fatalError("failed UUID lookup must defer the inventory decision")
+            } catch let fallback as VolumeQuery.InventoryFallback { return fallback }
+        }
+        let pending = try [deferred(configured), deferred(absent)]
+        expect(commands.calls == [lookup, otherLookup], "UUID lookups must not enumerate independently")
+        let results = query.refreshFromInventory(pending)
+        expect(results[configured.uuid] == .success(refreshed) && results[absent.uuid] == .failure(.offline),
+               "one complete inventory should recover a present volume and establish absence for another")
+        expect(commands.calls == [lookup, otherLookup, list, device, capacity], "fallback must not repeat UUID or capacity queries")
+
+        commands.calls = []
+        let recent = try deferred(configured, recent: refreshed)
+        expect(query.refreshFromInventory([recent])[configured.uuid] == .success(refreshed) &&
+               commands.calls == [lookup, list, device], "inventory recovery may reuse the same mount's in-flight capacity")
+        print("PASS: failed display lookups share one inventory and preserve in-flight capacity")
+
+        commands.calls = []
+        commands.outputs[list] = CommandResult(outcome: .exited(0), stdout: plist(["AllDisks": ["disk99s1", "disk98s1"]]))
+        commands.outputs["info|-plist|disk98s1"] = CommandResult(outcome: .exited(0), stdout: plist([
+            "DeviceIdentifier": "disk98s1", "VolumeUUID": configured.uuid, "FilesystemType": "ntfs"
+        ]))
+        let duplicates = query.refreshFromInventory(pending)
+        guard case .failure(.malformed)? = duplicates[configured.uuid] else {
+            fatalError("two devices with the same UUID cannot confirm a display volume")
+        }
+        expect(!commands.calls.contains(capacity), "ambiguous volumes must not trigger a capacity query")
+        commands.outputs[list] = CommandResult(outcome: .exited(0), stdout: plist([
+            "AllDisksAndPartitions": [["VolumeUUID": configured.uuid]]
+        ]))
+        expect(query.refreshFromInventory(pending)[configured.uuid] == .failure(.failed("lookup failed")),
+               "an unidentified partition cannot confirm absence")
+        commands.outputs[list] = CommandResult(outcome: .exited(0), stdout: fixture("list-single"))
+        commands.outputs[device] = CommandResult(outcome: .exited(0), stdout: plist([
+            "DeviceIdentifier": "disk99s1", "MountPoint": "/mock/target"
+        ]))
+        expect(query.refreshFromInventory(pending)[configured.uuid] == .failure(.failed("lookup failed")),
+               "a mounted volume with no filesystem or UUID cannot confirm absence")
+        print("PASS: ambiguous and incomplete device identities cannot establish a display state")
+
+        commands.outputs[device] = CommandResult(outcome: .exited(0), stdout: plist([
+            "DeviceIdentifier": "disk99s1", "FilesystemType": "ntfs"
+        ]))
+        let incomplete = query.refreshFromInventory(pending)
+        expect(incomplete[configured.uuid] == .failure(.failed("lookup failed")) &&
+               incomplete[absent.uuid] == .failure(.failed("other lookup failed")), "missing identities must preserve each lookup failure")
+        for key in [device, list] {
+            commands.outputs[key] = CommandResult(outcome: .timedOut)
+            let timeout = query.refreshFromInventory(pending)
+            expect(timeout[configured.uuid] == .failure(.timedOut) && timeout[absent.uuid] == .failure(.timedOut),
+                   "a timeout in the shared inventory must remain visible on every dependent lookup")
+        }
+        print("PASS: incomplete inventories cannot confirm absence and shared timeouts are preserved")
+
+        commands.calls = []
+        commands.outputs[lookup] = CommandResult(outcome: .exited(0), stdout: fixture("info-ntfs"))
+        commands.outputs[capacity] = CommandResult(outcome: .exited(1), stderr: Data("capacity failed".utf8))
+        do {
+            _ = try query.refresh(configured, for: .display(allowInventory: false))
+            fatalError("failed capacity query must not confirm a volume")
+        } catch let failure as VolumeQueryFailure {
+            expect(failure == .failed("capacity failed"), "capacity errors must bypass the inventory fallback")
+        }
+        expect(commands.calls == [lookup, capacity], "a capacity failure must not trigger further disk queries")
+        print("PASS: failed capacity reads never request fallback enumeration")
     }
 }

@@ -97,7 +97,7 @@ struct OperationTests {
             result.device = "disk99s1"
             result.volumeName = "Remount Volume"
             result.isMounted = mounted
-            result.currentMount = mounted ? "/Volumes/Original" : ""
+            result.currentMount = mounted ? directory.path + "/Original" : ""
             return result
         }, executeOperation: { operation, _ in
             steps.append(operation)

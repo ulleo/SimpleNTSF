@@ -55,6 +55,8 @@ private final class Login: LoginItem {
     var list: [String: Any]?
     var apfsContainers = [[String: Any]]()
     var timedOutDevice: String?
+    var listTimedOut = false
+    var infoRequests = [String]()
     var commands = [[String]]()
     var checks = [[String]]()
     var mountChecks = [[String]]()
@@ -94,13 +96,16 @@ private final class Login: LoginItem {
     func execute(_ executable: String, _ args: [String], _ timeout: TimeInterval) -> CommandResult {
         expect(time >= 5, "disk queries must wait for login")
         if executable == Constants.diskUtilPath {
-            if args == ["list", "-plist"] { return plist(list ?? ["AllDisks": details.keys.sorted()]) }
+            if args == ["list", "-plist"] {
+                if listTimedOut { return CommandResult(outcome: .timedOut) }
+                return plist(list ?? ["AllDisks": details.keys.sorted()])
+            }
             if args == ["apfs", "list", "-plist"] { return plist(["Containers": apfsContainers]) }
-            if let device = timedOutDevice, args == ["info", "-plist", device] { return CommandResult(outcome: .timedOut) }
             guard args.count == 3, args.prefix(2) == ["info", "-plist"], let raw = details[args[2]] else {
                 fatalError("expected a query by device, got \(args)")
             }
-            if failInfo { return CommandResult(outcome: .timedOut) }
+            infoRequests.append(args[2])
+            if failInfo || timedOutDevice == args[2] { return CommandResult(outcome: .timedOut) }
             onInfo?(args[2], timeout)
             return plist(raw)
         }
@@ -143,6 +148,7 @@ private final class Login: LoginItem {
 
     // Kelvin sign and ASCII K compare equal, but file URLs retain their distinct bytes.
     var remountPath: String { root.path + "/External: Test \u{212A} " }
+    var originalPath: String { root.path + "/Original" }
 
     func rewriteTargetSpelling() throws {
         let original = try MountPoint.normalize(remountPath)
@@ -155,7 +161,7 @@ private final class Login: LoginItem {
     static func forRemount() throws -> Login {
         let login = Login()
         try "\(a):\(login.remountPath)".write(to: login.config, atomically: true, encoding: .utf8)
-        login.add(a, "disk20s1", mountedAt: "/Volumes/Original")
+        login.add(a, "disk20s1", mountedAt: login.originalPath)
         return login
     }
 
@@ -173,6 +179,9 @@ private final class Login: LoginItem {
 @main
 struct LoginMountTests {
     static func main() throws {
+        try reportNTFSWriteFailure()
+        try verifyNTFSWriteAccess()
+        try rejectLateConfirmation()
         let login = Login()
         let path = login.root.path
         try "\(a):\(path)/nested/A\n\(b):\(path)/B\n\(c):\(path)/C".write(
@@ -226,7 +235,7 @@ struct LoginMountTests {
             case "disk20s1":
                 return CommandResult(outcome: .timedOut, stderr: Data("mount diagnostic".utf8))
             case "disk21s1":
-                mixed.details[device]?["MountPoint"] = "/Volumes/Elsewhere"
+                mixed.details[device]?["MountPoint"] = base + "/Elsewhere"
             case "disk22s1":
                 mixed.details[device]?["VolumeUUID"] = UUID().uuidString
             default: break
@@ -245,13 +254,13 @@ struct LoginMountTests {
             "keep operating after each failure and do not retry the command")
         expect(outcomes[0].operation.commandOutcome == .timedOut && outcomes[0].actual.currentMount == base + "/A",
             "a timeout may still result in a mounted volume")
-        expect(outcomes[1].operation.commandSucceeded && outcomes[1].actual.currentMount == "/Volumes/Elsewhere" &&
+        expect(outcomes[1].operation.commandSucceeded && outcomes[1].actual.currentMount == base + "/Elsewhere" &&
             outcomes[1].actual.isStateConfirmed && mixed.time == 20, "a wrong path stays a verified failure after 15s")
         expect(!outcomes[2].actual.isStateConfirmed, "a replacement volume cannot verify the original mount")
         let problems = mixed.reports[0].issues
         expect(problems.map(\.uuid) == [a, b, c] &&
             ["挂载", "超时", "mount diagnostic", base + "/A"].allSatisfy(problems[0].message.contains) &&
-            problems[1].message.contains("/Volumes/Elsewhere") && problems[2].message.contains("卷状态未确认"),
+            problems[1].message.contains(base + "/Elsewhere") && problems[2].message.contains("卷状态未确认"),
             "report each failure step independently with its verified state or explicit uncertainty")
         print("PASS: command timeout, wrong target and unknown state retain individual results before success")
 
@@ -260,24 +269,25 @@ struct LoginMountTests {
         try "\(a):\(destination)".write(to: running.config, atomically: true, encoding: .utf8)
         running.add(a, "disk20s1")
         running.onMount = { [unowned running] device, path in
+            running.infoRequests.removeAll()
             running.details[device]?["MountPoint"] = path
             return CommandResult(outcome: .timedOut, processExited: false)
         }
         running.launch()
         let unfinished = running.reports[0]
-        expect(running.commands == [helper("mount", a, "disk20s1", destination)] &&
+        expect(running.commands == [helper("mount", a, "disk20s1", destination)] && running.infoRequests.isEmpty &&
             unfinished.operations.count == 1 && unfinished.operations[0].mountOutcome == .timedOut &&
             !unfinished.operations[0].operation.processExited && !unfinished.operations[0].actual.isStateConfirmed &&
             unfinished.issues.count == 1 &&
             unfinished.issues[0].message.contains("卷状态未确认"),
-            "a matching mount point cannot confirm the final state while the timed-out process is still running")
-        print("PASS: an unfinished mount leaves volume state unconfirmed even when the target is visible")
+            "do not query the volume while the timed-out mount process may still be running")
+        print("PASS: an unfinished mount leaves volume state unconfirmed without a query")
 
         let unsafe = Login()
         let home = unsafe.root.path
         try "\(a):\(home)/Shared\n\(b):\(home)/Shared/.\n\(c):\(home)/NTFS\n\(d):\(home)/Unknown".write(
             to: unsafe.config, atomically: true, encoding: .utf8)
-        unsafe.add(a, "disk20s1", mountedAt: "/Volumes/Preserved")
+        unsafe.add(a, "disk20s1", mountedAt: home + "/Preserved")
         unsafe.add(b, "disk21s1")
         unsafe.add(c, "disk22s1")
         unsafe.add(d, "disk23s1")
@@ -287,11 +297,11 @@ struct LoginMountTests {
         let blocked = unsafe.reports[0].issues
         expect(unsafe.commands.isEmpty && blocked.count == 4 &&
             blocked.filter { $0.message.contains("冲突") }.count == 2 &&
-            blocked.contains { $0.uuid == a && $0.message.contains("/Volumes/Preserved") } &&
+            blocked.contains { $0.uuid == a && $0.message.contains(home + "/Preserved") } &&
             blocked.contains { $0.uuid == c && $0.message.contains("NTFS") && $0.message.contains("未挂载") } &&
             blocked.contains { $0.uuid == d && $0.message.contains("不支持") } &&
             ["Shared", "NTFS", "Unknown"].allSatisfy { !FileManager.default.fileExists(atPath: home + "/" + $0) },
-            "conflicts, third-party drivers and unsupported filesystems must not even create directories")
+            "conflicts, missing drivers and unsupported filesystems must not even create directories")
         print("PASS: initial conflicts and unsupported mounts preserve all target directories")
 
         let queued = Login()
@@ -399,17 +409,22 @@ struct LoginMountTests {
         later.onMount = { [unowned later] device, path in
             later.details[device]?["MountPoint"] = path
             if device == "disk21s1" {
-                later.details["disk20s1"]?["MountPoint"] = "/Volumes/Moved"
+                later.details["disk20s1"]?["MountPoint"] = laterPath + "/Moved"
                 later.details["disk21s1"]?["Internal"] = nil
             }
+            if device == "disk22s1" { later.details["disk20s1"]?["FilesystemType"] = "ntfs" }
             return CommandResult(outcome: .exited(0))
+        }
+        later.onInfo = { [unowned later] device, _ in
+            // C's first verification succeeds. Its next query, during D's preflight, times out.
+            if device == "disk22s1" && later.commands.count == 3 { later.timedOutDevice = device }
         }
         later.launch()
         let after = later.reports[0]
         expect(after.operations.count == 4 && after.operations.allSatisfy { $0.operation.success } &&
             after.operations[0].actual.currentMount == laterPath + "/" + a &&
-            after.issues.map(\.uuid) == [a, b] && after.issues[0].message.contains("/Volumes/Moved") &&
-            after.issues[1].message.contains("卷状态未确认"),
+            after.issues.map(\.uuid) == [a, b, a, c] && after.issues[0].message.contains(laterPath + "/Moved") &&
+            after.issues.dropFirst().allSatisfy { $0.message.contains("卷状态未确认") },
             "later changes and unknown state are separate issues and never replace original results")
         print("PASS: later query anomalies are separate and preserve verified operations")
 
@@ -417,12 +432,12 @@ struct LoginMountTests {
         let manualPath = manual.root.path
         try "\(a):\(manualPath)/A\n\(b):\(manualPath)/B".write(to: manual.config, atomically: true, encoding: .utf8)
         manual.add(a, "disk20s1")
-        manual.add(b, "disk21s1", mountedAt: "/Volumes/Elsewhere")
+        manual.add(b, "disk21s1", mountedAt: manualPath + "/Elsewhere")
         var unmounted = false
         let window = DiskManager(configURL: manual.config, queryDisk: { disk in
             var value = disk
             value.isMounted = disk.uuid == b && !unmounted
-            value.currentMount = value.isMounted ? "/Volumes/Elsewhere" : ""
+            value.currentMount = value.isMounted ? manualPath + "/Elsewhere" : ""
             return value
         }, executeOperation: { operation, disk in
             expect(operation == .unmount && disk.uuid == b, "only manual unmount of B may proceed")
@@ -491,6 +506,8 @@ struct LoginMountTests {
         try remountOnlySelectedVolume()
         try loginWithThreeConfiguredVolumes()
         try stopAfterFailedUnmount()
+        try stopAfterUnconfirmedUnmount()
+        try stopAfterHelperQueryTimeout()
         try reportBothSteps()
         try finishInFlightRemount()
         try avoidStaleMountAfterUnmount()
@@ -522,9 +539,9 @@ struct LoginMountTests {
                 "后续挂载命令未获免密授权" : "无法确认后续挂载命令的免密授权"
             expect(login.checks == [helper("check", a, "disk20s1", login.remountPath)] && login.mountChecks == [check] &&
                 login.commands.isEmpty && login.reports[0].operations.isEmpty &&
-                login.details["disk20s1"]?["MountPoint"] as? String == "/Volumes/Original" &&
+                login.details["disk20s1"]?["MountPoint"] as? String == login.originalPath &&
                 !FileManager.default.fileExists(atPath: login.remountPath) && issues.count == 1 && issues[0].uuid == a &&
-                [reason, "/Volumes/Original"].allSatisfy(issues[0].message.contains),
+                [reason, login.originalPath].allSatisfy(issues[0].message.contains),
                 "a successful helper check cannot authorize an unmount if the exact mount command is unverifiable: \(failure)")
         }
         print("PASS: the original mount survives denied or malformed sudo policy for the exact mount command")
@@ -543,13 +560,13 @@ struct LoginMountTests {
         ntfs.executables.append("/opt/homebrew/sbin/mount_ntfs")
         ntfs.launch()
         expect(ntfs.commands.isEmpty && ntfs.checks.isEmpty && ntfs.reports[0].issues.count == 1 &&
-            ["NTFS", "不支持", "/Volumes/Original"].allSatisfy(ntfs.reports[0].issues[0].message.contains),
-            "even an installed third-party NTFS driver cannot authorize an unmount")
+            ["NTFS", "授权", ntfs.originalPath].allSatisfy(ntfs.reports[0].issues[0].message.contains),
+            "a Homebrew wrapper alone cannot authorize an unmount")
 
         let denied = Login()
         let path = denied.root.path
         try "\(a):\(path)/A\n\(b):\(path)/B".write(to: denied.config, atomically: true, encoding: .utf8)
-        denied.add(a, "disk20s1", mountedAt: "/Volumes/Preserved")
+        denied.add(a, "disk20s1", mountedAt: path + "/Preserved")
         denied.add(b, "disk20s2")
         denied.onCheck = { CommandResult(outcome: .exited(1), stderr: Data("sudo: a password is required\n".utf8)) }
         denied.launch()
@@ -557,7 +574,7 @@ struct LoginMountTests {
             denied.commands == [helper("mount", b, "disk20s2", path + "/B")] &&
             !FileManager.default.fileExists(atPath: path + "/A") &&
             denied.reports[0].issues.count == 1 &&
-            ["拒绝", "免密", "/Volumes/Preserved"].allSatisfy(denied.reports[0].issues[0].message.contains),
+            ["拒绝", "免密", path + "/Preserved"].allSatisfy(denied.reports[0].issues[0].message.contains),
             "a password requirement for the helper must keep A accessible and still allow B")
         print("PASS: a non-interactive helper denial preserves the original mount")
 
@@ -573,7 +590,7 @@ struct LoginMountTests {
             login.onCheck = { reply }
             login.launch()
             expect(login.checks.count == 1 && login.commands.isEmpty && login.reports[0].issues.count == 1 &&
-                [expected, "免密", "/Volumes/Original"].allSatisfy(login.reports[0].issues[0].message.contains),
+                [expected, "免密", login.originalPath].allSatisfy(login.reports[0].issues[0].message.contains),
                 "distinguish an explicit denial from an unreadable policy, ambiguous failure or timeout")
         }
         print("PASS: denied and unknown policy results preserve original mounts with distinct explanations")
@@ -582,20 +599,20 @@ struct LoginMountTests {
         revoked.onUnmount = { _ in CommandResult(outcome: .exited(1), stderr: Data("sudo: a password is required\n".utf8)) }
         revoked.launch()
         let operation = revoked.reports[0].operations.first
-        expect(revoked.commands == [helper("remount-unmount", a, "disk20s1", revoked.remountPath, source: "/Volumes/Original")] &&
+        expect(revoked.commands == [helper("remount-unmount", a, "disk20s1", revoked.remountPath, source: revoked.originalPath)] &&
             operation?.operation.authorizationDenied == true && operation?.mountOutcome == nil &&
-            operation?.actual.currentMount == "/Volumes/Original",
+            operation?.actual.currentMount == revoked.originalPath,
             "revocation after a successful check must stop before the mount without falling back")
         print("PASS: a failed restricted unmount cannot fall back to an ordinary unmount")
     }
 
     private static func remountOnlySelectedVolume() throws {
         let login = try Login.forRemount()
-        login.add(b, "disk20s2", mountedAt: "/Volumes/Other")
+        login.add(b, "disk20s2", mountedAt: login.root.path + "/Other")
         login.launch()
         expect(login.checks == [helper("check", a, "disk20s1", login.remountPath)] && login.mountChecks.count == 1 &&
             login.commands == [
-            helper("remount-unmount", a, "disk20s1", login.remountPath, source: "/Volumes/Original"),
+            helper("remount-unmount", a, "disk20s1", login.remountPath, source: login.originalPath),
             helper("mount", a, "disk20s1", login.remountPath)
         ], "all three restricted helper requests must match the approved volume and exact target")
         let report = login.reports[0]
@@ -617,14 +634,14 @@ struct LoginMountTests {
         try FileManager.default.createDirectory(atPath: home + "/A", withIntermediateDirectories: true)
         let file = login.root.appendingPathComponent("A/keep")
         try Data([1]).write(to: file)
-        login.add(b, "disk20s1", mountedAt: "/Volumes/Original")
+        login.add(b, "disk20s1", mountedAt: login.originalPath)
         login.launch()
         let report = login.reports[0]
         let contents = try Data(contentsOf: file)
         expect(contents == Data([1]) && report.issues.isEmpty && report.operations.map(\.actual.uuid) == [b] &&
             report.operations[0].operation.success && report.operations[0].actual.currentMount == login.remountPath + "/." &&
             login.commands == [
-                helper("remount-unmount", b, "disk20s1", login.remountPath, source: "/Volumes/Original"),
+                helper("remount-unmount", b, "disk20s1", login.remountPath, source: login.originalPath),
                 helper("mount", b, "disk20s1", login.remountPath)
             ], "keep read-only A and its files intact, remount only B and ignore offline C")
 
@@ -657,7 +674,7 @@ struct LoginMountTests {
 
         expect(!login.task.setEnabled(false).isOn, "disable automatic mounting")
         login.session = "disabled"
-        login.add(b, "disk20s1", mountedAt: "/Volumes/Original")
+        login.add(b, "disk20s1", mountedAt: login.originalPath)
         login.launch()
         expect(login.reports.count == 1 && login.commands.count == 3, "B must stay put on the next login")
         print("PASS: only B remounts at login, late C mounts manually and disabling prevents a second run")
@@ -748,7 +765,7 @@ struct LoginMountTests {
             login.launch()
             expect(login.checks == [helper("check", a, "disk20s1", login.remountPath)] && login.commands.isEmpty &&
                 !FileManager.default.fileExists(atPath: login.remountPath) && login.reports[0].issues.count == 1 &&
-                ["无法确认", "免密", "/Volumes/Original"].allSatisfy(login.reports[0].issues[0].message.contains),
+                ["无法确认", "免密", login.originalPath].allSatisfy(login.reports[0].issues[0].message.contains),
                 "an incomplete or noisy check must leave the original mount intact despite exit code zero")
         }
         print("PASS: only a complete, silent helper check permits a remount")
@@ -765,7 +782,7 @@ struct LoginMountTests {
                 case "rewritten": try! login.rewriteTargetSpelling()
                 case "replaced": login.details["disk20s1"]?["VolumeUUID"] = b
                 case "offline": login.details.removeValue(forKey: "disk20s1")
-                case "moved": login.details["disk20s1"]?["MountPoint"] = "/Volumes/Moved"
+                case "moved": login.details["disk20s1"]?["MountPoint"] = login.root.path + "/Moved"
                 case "busy directory":
                     try! FileManager.default.createDirectory(atPath: login.remountPath, withIntermediateDirectories: true)
                     try! Data([1]).write(to: URL(fileURLWithPath: login.remountPath + "/keep"))
@@ -787,6 +804,20 @@ struct LoginMountTests {
     }
 
     private static func replaceWhileReadingAnotherVolume() throws {
+        for mounted in [true, false] {
+            let login = try Login.forRemount()
+            if !mounted { login.details["disk20s1"]?["MountPoint"] = nil }
+            login.details["disk20s1"]?["FilesystemType"] = "ntfs"
+            login.executables.append(NTFSDriver.executable)
+            // The first snapshot still returns NTFS, but the next scan sees exFAT at the same device and UUID.
+            login.onInfo = { [unowned login] device, _ in login.details[device]?["FilesystemType"] = "exfat" }
+            login.launch()
+            expect(login.checks.isEmpty && login.commands.isEmpty &&
+                login.reports[0].issues.contains { $0.uuid == a && $0.message.contains("文件系统") },
+                "changed filesystem must stop before authorization, mount or unmount")
+        }
+        print("PASS: login pins the original filesystem even if UUID and device are unchanged")
+
         for mounted in [true, false] {
             let login = try Login.forRemount()
             if !mounted { login.details["disk20s1"]?["MountPoint"] = nil }
@@ -822,27 +853,82 @@ struct LoginMountTests {
             login.launch()
             let report = login.reports[0]
             expect(login.commands == [
-                helper("remount-unmount", a, "disk20s1", login.remountPath, source: "/Volumes/Original"),
+                helper("remount-unmount", a, "disk20s1", login.remountPath, source: login.originalPath),
                 helper("mount", b, "disk20s2", login.root.path + "/B")
             ] && report.operations.map(\.operation.success) == [false, true] &&
                 report.operations[0].actual.isMounted == !timeout && report.operations[0].mountOutcome == nil &&
                 report.operations[0].operation.commandOutcome == (timeout ? .timedOut : .exited(1)),
                 "a failed unmount stops only A, checks its actual state and proceeds to B")
-            let expected = ["卸载失败", timeout ? "超时" : "Resource busy", timeout ? "未挂载" : "/Volumes/Original"]
+            let expected = ["卸载失败", timeout ? "超时" : "Resource busy", timeout ? "未挂载" : login.originalPath]
             expect(report.issues.count == 1 && expected.allSatisfy(report.issues[0].message.contains),
                 "distinguish a busy volume from an unmount that took effect despite timing out")
         }
         print("PASS: an unmount failure stops that volume and still verifies its actual mount state")
     }
 
+    private static func stopAfterUnconfirmedUnmount() throws {
+        for exited in [false, true] {
+            let login = try Login.forRemount()
+            login.onUnmount = { [unowned login] device in
+                login.infoRequests.removeAll()
+                guard exited else { return CommandResult(outcome: .timedOut, processExited: false) }
+                // Another missing identity can be the first inventory issue when the list omits UUIDs.
+                login.details["disk10s1"] = ["DeviceIdentifier": "disk10s1"]
+                login.timedOutDevice = device
+                return CommandResult(outcome: .exited(0))
+            }
+            login.launch()
+            let report = login.reports[0]
+            let queries = login.infoRequests.filter { $0 == "disk20s1" }
+            expect(queries.count == (exited ? 1 : 0) && login.commands.count == 1 && report.operations.count == 1 &&
+                !report.operations[0].actual.isStateConfirmed && report.operations[0].mountOutcome == nil &&
+                report.operations[0].operation.processExited == exited && report.issues.count == 1 &&
+                report.issues[0].message.contains(exited ? "查询超时" : "进程退出尚未确认"),
+                "an unfinished unmount or a timed-out state check must stop without querying again or mounting")
+        }
+        let login = try Login.forRemount()
+        login.onUnmount = { [unowned login] _ in
+            login.infoRequests.removeAll()
+            login.listTimedOut = true
+            return CommandResult(outcome: .exited(0))
+        }
+        login.launch()
+        expect(login.commands.count == 1 && login.infoRequests.isEmpty &&
+            login.reports[0].operations.first?.actual.isTimeout == true,
+            "an inventory timeout after unmount must stop before any further query")
+        print("PASS: no extra query after an unfinished unmount or a timeout checking the list or unmounted device")
+    }
+
+    private static func stopAfterHelperQueryTimeout() throws {
+        for stage in ["check", "remount-unmount", "mount"] {
+            let login = try Login.forRemount()
+            let timeout = CommandResult(outcome: .exited(123), stderr: Data("sudo: warning\nUMT_VOLUME_QUERY_TIMED_OUT\n".utf8))
+            switch stage {
+            case "check": login.onCheck = { [unowned login] in login.infoRequests.removeAll(); return timeout }
+            case "remount-unmount": login.onUnmount = { [unowned login] _ in login.infoRequests.removeAll(); return timeout }
+            default: login.onMount = { [unowned login] _, _ in login.infoRequests.removeAll(); return timeout }
+            }
+            login.launch()
+            let report = login.reports[0]
+            expect(login.infoRequests.isEmpty && report.issues.count == 1 &&
+                   report.issues[0].message.contains("卷状态未确认") && report.issues[0].message.contains("超时"),
+                   "helper timeout at \(stage) must stop without a follow-up query")
+            expect(login.commands.count == (stage == "check" ? 0 : stage == "mount" ? 2 : 1) &&
+                   report.operations.allSatisfy { !$0.actual.isStateConfirmed && $0.actual.isTimeout },
+                   "a timed-out device query cannot authorize the next step")
+        }
+        print("PASS: login honors helper query timeouts during checks and both remount steps")
+    }
+
     private static func reportBothSteps() throws {
-        for state in ["未挂载", "卷状态未确认", "/Volumes/Wrong", "挂载超时"] {
+        for state in ["未挂载", "卷状态未确认", "目标不一致", "挂载超时"] {
             let login = try Login.forRemount()
             login.onMount = { [unowned login] device, target in
+                login.infoRequests.removeAll()
                 switch state {
                 case "未挂载": return CommandResult(outcome: .exited(5), stderr: Data("driver failed".utf8))
                 case "卷状态未确认": login.failInfo = true
-                case "/Volumes/Wrong": login.details[device]?["MountPoint"] = state
+                case "目标不一致": login.details[device]?["MountPoint"] = login.root.path + "/Wrong"
                 default:
                     login.details[device]?["MountPoint"] = target
                     return CommandResult(outcome: .timedOut)
@@ -851,8 +937,11 @@ struct LoginMountTests {
             }
             login.launch()
             let report = login.reports[0]
-            let status = state == "挂载超时" ? login.remountPath : state
+            let status = ["挂载超时": login.remountPath, "目标不一致": login.root.path + "/Wrong"][state] ?? state
             let outcome: CommandOutcome = state == "挂载超时" ? .timedOut : (state == "未挂载" ? .exited(5) : .exited(0))
+            if state != "目标不一致" {
+                expect(login.infoRequests == ["disk20s1"], "check once after an exited command fails or a query times out")
+            }
             expect(login.commands.count == 2 && report.operations.count == 1 && !report.operations[0].operation.success &&
                 report.operations[0].unmountOutcome == .exited(0) && report.operations[0].mountOutcome == outcome &&
                 report.issues.count == 1 && ["卸载成功", "挂载", status].allSatisfy(report.issues[0].message.contains),
@@ -886,7 +975,7 @@ struct LoginMountTests {
         expect(disabled.wait(timeout: .now() + 5) == .success && login.checks == [
             helper("check", a, "disk20s1", login.remountPath)
         ] && login.commands == [
-            helper("remount-unmount", a, "disk20s1", login.remountPath, source: "/Volumes/Original"),
+            helper("remount-unmount", a, "disk20s1", login.remountPath, source: login.originalPath),
             helper("mount", a, "disk20s1", login.remountPath)
         ], "turning off after the unmount must not interrupt A or allow B to start")
         let first = login.reports[0].operations.first
@@ -929,5 +1018,78 @@ struct LoginMountTests {
                 "do not issue a stale mount if the device, directory or configuration changes during unmount: \(change)")
         }
         print("PASS: a successful unmount cannot authorize a replacement device or stale destination")
+    }
+
+    private static func rejectLateConfirmation() throws {
+        let login = Login()
+        try "\(a):\(login.root.path)/A".write(to: login.config, atomically: true, encoding: .utf8)
+        login.add(a, "disk20s1")
+        login.details["disk20s1"]?["FilesystemType"] = "ntfs"
+        login.executables.append(NTFSDriver.executable)
+        login.onMount = { [unowned login] device, path in
+            login.details[device]?["MountPoint"] = path
+            login.details[device]?["WritableVolume"] = true
+            login.infoRequests.removeAll()
+            login.onInfo = { [unowned login] _, _ in login.time += VolumeOperation.verificationTimeout + 1 }
+            return CommandResult(outcome: .exited(0))
+        }
+        login.launch()
+        let report = login.reports[0]
+        expect(login.commands.count == 1 && login.infoRequests.count == 1 &&
+               report.operations.first?.actual.isTimeout == true && report.operations.first?.operation.success == false &&
+               report.issues.first?.message.contains("超时") == true,
+               "a late writable response for the exact mount point cannot confirm a login mount")
+        print("PASS: the login deadline rejects late writable responses without retrying")
+    }
+
+    private static func reportNTFSWriteFailure() throws {
+        for writable in [false, nil] as [Bool?] {
+            let stalled = try Login.forRemount()
+            stalled.executables.append(VolumeFileSystem.ntfs.mountExecutable)
+            stalled.details["disk20s1"]?["FilesystemType"] = "ntfs"
+            stalled.details["disk20s1"]?["WritableVolume"] = writable
+            stalled.launch()
+            let report = stalled.reports[0]
+            let expected = ["卸载成功", writable == false ? "只读" : "无法确认", stalled.remountPath + "/."]
+            expect(stalled.commands.count == 2 && report.issues.count == 1 && expected.allSatisfy(report.issues[0].message.contains),
+                "a write-access failure must include the actual NTFS mount point")
+        }
+        print("PASS: NTFS write failures include the actual mount point")
+    }
+
+    private static func verifyNTFSWriteAccess() throws {
+        let login = try Login.forRemount()
+        try "\(a):\(login.remountPath)\n\(b):\(login.root.path)/B\n\(c):\(login.root.path)/C".write(
+            to: login.config, atomically: true, encoding: .utf8)
+        login.add(b, "disk21s1")
+        login.add(c, "disk22s1")
+        login.executables.append(VolumeFileSystem.ntfs.mountExecutable)
+        for device in ["disk20s1", "disk21s1"] {
+            login.details[device]?["FilesystemType"] = "ntfs"
+            login.details[device]?["WritableMedia"] = true
+        }
+        login.details["disk20s1"]?["Writable"] = true
+        login.onMount = { [unowned login] device, path in
+            login.details[device]?["MountPoint"] = path
+            if device == "disk20s1" {
+                login.details[device]?["Writable"] = nil
+            } else if device == "disk21s1" {
+                expect(login.time >= 5.25, "wait for the new write flag before attempting B")
+                login.details["disk20s1"]?["WritableVolume"] = false
+            }
+            return CommandResult(outcome: .exited(0))
+        }
+        login.afterSleep = { [unowned login] in
+            if login.time == 5.25 { login.details["disk20s1"]?["WritableVolume"] = true }
+        }
+        login.launch()
+        let report = login.reports[0]
+        expect(login.commands.count == 4 && report.operations.map(\.operation.success) == [true, false, true],
+            "poll NTFS remount without retrying the command and continue after unconfirmed write access")
+        expect(report.issues.count == 2 &&
+            report.issues.contains { $0.uuid == b && $0.message.contains("无法确认") && $0.message.contains("可写") } &&
+            report.issues.contains { $0.uuid == a && $0.message.contains("后续查询") && $0.message.contains("只读") },
+            "report missing volume write access and later read-only changes at an unchanged mount point")
+        print("PASS: login verifies current NTFS volume write access and reports later changes")
     }
 }

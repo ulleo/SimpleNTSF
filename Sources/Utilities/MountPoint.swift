@@ -36,7 +36,8 @@ enum MountPoint {
     // Resolve each existing ancestor before appending nonexistent children. Foundation's
     // resolvingSymlinksInPath alone leaves symlinks unresolved when the final path is absent.
     private static func resolve(_ path: String, depth: Int, requireExistingLinks: Bool = false,
-                                avoidingMount: SourceMount? = nil) throws -> String {
+                                avoidingMount: SourceMount? = nil,
+                                beforeAccess: ((String) throws -> Void)? = nil) throws -> String {
         guard depth < 40 else { throw Invalid(message: "挂载点包含循环符号链接") }
         var result = URL(fileURLWithPath: "/")
         // A combining mark at the start of a filename can join "/" into one Swift Character.
@@ -45,18 +46,21 @@ enum MountPoint {
             if part == "." { continue }
             if part == ".." { result.deleteLastPathComponent(); continue }
             let parent = result
-            result.appendPathComponent(part)
+            result.appendPathComponent(part, isDirectory: false)
+            try beforeAccess?(result.path)
             // A later symlink or ".." may leave the volume, but this step still needs it to be mounted.
             if let mount = avoidingMount, mount.matches(result.path) {
                 throw Invalid(message: mount.dependent + "的路径依赖待卸载的卷，请改用独立路径：" + mount.path)
             }
             if let destination = try? FileManager.default.destinationOfSymbolicLink(atPath: result.path) {
+                let target = destination.hasPrefix("/") ? destination : parent.path + "/" + destination
+                // Check each destination component before fileExists can follow the link onto a stalled volume.
+                let resolved = try resolve(target, depth: depth + 1, requireExistingLinks: requireExistingLinks,
+                    avoidingMount: avoidingMount, beforeAccess: beforeAccess)
                 if requireExistingLinks && !FileManager.default.fileExists(atPath: result.path) {
                     throw Invalid(message: "无法确认挂载点的符号链接有效：" + result.path)
                 }
-                let target = destination.hasPrefix("/") ? destination : parent.path + "/" + destination
-                result = URL(fileURLWithPath: try resolve(target, depth: depth + 1,
-                    requireExistingLinks: requireExistingLinks, avoidingMount: avoidingMount))
+                result = URL(fileURLWithPath: resolved, isDirectory: false)
             }
         }
         return result.path
@@ -74,12 +78,13 @@ enum MountPoint {
     }
 
     static func normalize(_ path: String, requireExistingLinks: Bool = false,
-                          avoidingMount: String? = nil) throws -> String {
+                          avoidingMount: String? = nil, beforeAccess: ((String) throws -> Void)? = nil) throws -> String {
         try validateConfigurationPath(path)
         let expanded = (path as NSString).expandingTildeInPath
         guard expanded.hasPrefix("/") else { throw Invalid(message: "挂载点必须为绝对路径或 ~/ 开头的路径") }
         let resolved = try resolve(expanded, depth: 0, requireExistingLinks: requireExistingLinks,
-                                   avoidingMount: avoidingMount.map { try SourceMount($0, dependent: "目标挂载点") })
+                                   avoidingMount: avoidingMount.map { try SourceMount($0, dependent: "目标挂载点") },
+                                   beforeAccess: beforeAccess)
         try validateConfigurationPath(resolved)
         for prefix in Constants.forbiddenMountPrefixes {
             if contains(resolved, in: try resolvedPath(prefix)) {

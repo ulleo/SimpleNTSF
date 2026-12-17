@@ -46,14 +46,16 @@ extension LoginInventory {
 
 enum LoginMountPoint {
     // A missing target inherits the case rules of the user's home filesystem.
-    fileprivate static func key(_ resolvedPath: String) -> String {
-        let home = FileManager.default.homeDirectoryForCurrentUser.path
-        return pathconf(home, _PC_CASE_SENSITIVE) == 1 ? resolvedPath : resolvedPath.folding(options: .caseInsensitive, locale: nil)
+    private static let caseSensitive = pathconf(FileManager.default.homeDirectoryForCurrentUser.path, _PC_CASE_SENSITIVE) == 1
+
+    static func key(_ resolvedPath: String) -> String {
+        caseSensitive ? resolvedPath : resolvedPath.folding(options: .caseInsensitive, locale: nil)
     }
 
     static func equivalent(_ lhs: String, _ rhs: String) -> Bool {
-        guard lhs.hasPrefix("/"), rhs.hasPrefix("/"),
-              let first = try? MountPoint.resolvedPath(lhs),
+        guard lhs.hasPrefix("/"), rhs.hasPrefix("/") else { return false }
+        if lhs.utf8.elementsEqual(rhs.utf8) { return true }
+        guard let first = try? MountPoint.resolvedPath(lhs),
               let second = try? MountPoint.resolvedPath(rhs) else { return false }
         return key(first) == key(second)
     }

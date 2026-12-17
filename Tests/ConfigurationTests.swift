@@ -83,6 +83,26 @@ struct ConfigurationTests {
         print("PASS: directory ownership, symlink resolution and non-directory rejection")
         expect(manager.updateMountPoint(uuid: uuid, newMountPoint: "~/Mounted/./Configuration Test").success, "equivalent target must save")
         expect(!manager.disks[0].needsRemount, "equivalent target and actual paths must not request remount")
+        let observed = DiskManager(configURL: config, queryDisk: { disk in
+            var result = disk
+            result.isMounted = true
+            result.currentMount = alias.path
+            return result
+        })
+        try "\(uuid):\(real.path)\n".write(to: config, atomically: true, encoding: .utf8)
+        observed.loadConfig()
+        waitUntil("alias observation must finish") { !observed.isLoading }
+        expect(!observed.disks[0].needsRemount, "fresh mount observation must resolve aliases")
+        try fm.removeItem(at: alias)
+        try fm.createSymbolicLink(at: alias, withDestinationURL: fixture)
+        expect(!observed.disks[0].needsRemount, "rendering an observation must not revisit the filesystem")
+        observed.loadConfig()
+        waitUntil("changed alias observation must finish") { !observed.isLoading }
+        expect(observed.disks[0].needsRemount, "a new observation must resolve the alias again")
+        expect(observed.updateMountPoint(uuid: uuid, newMountPoint: fixture.path).success &&
+               !observed.disks[0].needsRemount, "editing the target must compare with the observed actual path")
+        try "\(uuid):\(target)\n".write(to: config, atomically: true, encoding: .utf8)
+        print("PASS: rendering uses observed mount paths while fresh queries pick up changed links")
         let snapshot = manager.disks
         let contents = try Data(contentsOf: config)
         let thirdUUID = "32345678-1234-1234-1234-123456789ABC"

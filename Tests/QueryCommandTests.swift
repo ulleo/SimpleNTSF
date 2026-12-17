@@ -10,8 +10,10 @@ private func waitUntil(_ message: String, _ condition: () -> Bool) {
 }
 
 private final class QueryCommands {
+    private let actualMount: String
     var failurePath: String?
     var outcome: CommandOutcome = .exited(0)
+    init(actualMount: String) { self.actualMount = actualMount }
     func run(_ executable: String, _ arguments: [String], _ timeout: TimeInterval) -> CommandResult {
         if executable == failurePath {
             return CommandResult(outcome: outcome, stderr: Data("fixture diagnostic".utf8))
@@ -20,10 +22,10 @@ private final class QueryCommands {
         switch executable {
         case Constants.diskUtilPath:
             guard arguments.first == "info" else { return CommandResult(outcome: .exited(1)) }
-            let synthetic: [String: Any] = ["DeviceIdentifier": "disk99s1", "VolumeUUID": "12345678-1234-1234-1234-123456789ABC", "VolumeName": "Test: Volume", "FilesystemType": "ntfs", "MountPoint": "/Volumes/Fixture Disk"]
+            let synthetic: [String: Any] = ["DeviceIdentifier": "disk99s1", "VolumeUUID": "12345678-1234-1234-1234-123456789ABC", "VolumeName": "Test: Volume", "FilesystemType": "ntfs", "MountPoint": actualMount]
             return CommandResult(outcome: .exited(0), stdout: try! PropertyListSerialization.data(fromPropertyList: synthetic, format: .xml, options: 0))
         case "/bin/df":
-            expect(arguments == ["-h", "/Volumes/Fixture Disk"], "usage must query the actual mount, retaining spaces")
+            expect(arguments == ["-h", actualMount], "usage must query the actual mount, retaining spaces")
             output = "Filesystem Size Used Avail Capacity\n/dev/disk99s1 2Gi 1Gi 1Gi 50%\n"
         default: fatalError("unexpected command: " + executable)
         }
@@ -41,7 +43,7 @@ struct QueryCommandTests {
         let config = directory.appendingPathComponent("volumes.conf")
         let target = fm.homeDirectoryForCurrentUser.appendingPathComponent("Mounted/Target").path
         try "12345678-1234-1234-1234-123456789ABC:\(target)\n".write(to: config, atomically: true, encoding: .utf8)
-        let commands = QueryCommands()
+        let commands = QueryCommands(actualMount: directory.path + "/Fixture Disk")
         let manager = DiskManager(configURL: config, executeCommand: commands.run)
         func refresh() {
             var completed = false

@@ -12,7 +12,10 @@ struct VolumeDetail: View {
 
     private var metadata: String {
         guard disk.hasConfirmedInformation else { return "名称取自目标文件夹" }
-        let parts = [disk.fileSystemType, disk.device].compactMap { $0 }.filter { !$0.isEmpty }
+        var parts = [disk.fileSystemType, disk.device].compactMap { $0 }.filter { !$0.isEmpty }
+        if disk.canUnmount, disk.fileSystemType == "NTFS" {
+            parts.append(disk.isVolumeWritable.map { $0 ? "可读写" : "只读" } ?? "写入状态未确认")
+        }
         return (disk.isStateConfirmed ? "" : "上次查询  ·  ") + parts.joined(separator: "  ·  ")
     }
 
@@ -108,12 +111,11 @@ struct VolumeDetail: View {
     }
 
     @ViewBuilder private func actions(remount: Bool) -> some View {
-        let incompatible = disk.fileSystemType.flatMap(VolumeFileSystem.init(name:)) == .ntfs
         HStack(spacing: 12) {
             if operating {
                 ProgressView().controlSize(.small)
                 Text("处理中…").foregroundColor(.secondary)
-            } else if (disk.canMount || remount) && !incompatible {
+            } else if disk.canMount || remount {
                 Button { onOperation(remount ? .remount : .mount) } label: {
                     Label(remount ? "重新挂载" : "挂载", systemImage: remount ? "arrow.triangle.2.circlepath" : "externaldrive")
                 }
@@ -125,7 +127,7 @@ struct VolumeDetail: View {
                 .buttonStyle(.bordered).controlSize(.large)
             }
             Menu {
-                if remount && !incompatible { Button("卸载") { onOperation(.unmount) } }
+                if remount { Button("卸载") { onOperation(.unmount) } }
                 Button("编辑目标挂载点…", action: onEdit)
                 Divider()
                 Button("移除挂载配置…", role: .destructive, action: onDelete)
@@ -138,9 +140,6 @@ struct VolumeDetail: View {
         }
         .disabled(operating || batch)
         .fixedSize()
-        if incompatible && (disk.canMount || remount) {
-            Text("受限授权不支持挂载 NTFS 卷。").font(.callout).foregroundColor(.secondary)
-        }
     }
 
     private func infoRow<Trailing: View>(_ icon: String, _ label: String, _ value: String, muted: Bool = false,

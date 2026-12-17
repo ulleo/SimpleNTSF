@@ -5,7 +5,8 @@ import Foundation
 enum RestrictedOperation {
     private static let directoryFlags = O_RDONLY | O_DIRECTORY | O_NOFOLLOW_ANY | O_CLOEXEC
 
-    static func perform(arguments: [String], policy: MountPolicy, execute: @escaping CommandExecuting) -> CommandResult {
+    static func perform(arguments: [String], policy: MountPolicy, execute: @escaping CommandExecuting,
+                        ntfsPreflight: (uid_t) -> String? = NTFSDriver.preflight) -> CommandResult {
         guard let verb = arguments.first, let action = MountAccess.Action(rawValue: verb),
               arguments.count == (action.requiresSource ? 6 : 5),
               UUID(uuidString: arguments[1])?.uuidString == arguments[1], validDevice(arguments[2]),
@@ -17,8 +18,9 @@ enum RestrictedOperation {
               validPath(policy.home), validPath(target), target.utf8.starts(with: (policy.home + "/").utf8) else {
             return denied("卷 UUID 或目标挂载点未经管理员批准，请重新配置权限")
         }
-        guard action == .unmount || format.mountExecutable != nil else {
-            return denied("受限授权不支持使用第三方 NTFS 驱动挂载")
+        // mount_ntfs copies this value into a comma-separated volname option.
+        if action != .unmount && format == .ntfs && target.utf8.contains(where: { $0 == 44 || $0 == 92 }) {
+            return denied("NTFS 目标挂载点不能包含逗号或反斜杠")
         }
 
         // Hold the existing directory across discovery. A fresh walk below must reach this same inode.
@@ -27,6 +29,11 @@ enum RestrictedOperation {
             return denied("目标挂载点不存在或包含符号链接")
         }
         defer { if original >= 0 { close(original) } }
+        // The driver probe can take seconds. Discover the physical origin and recheck the
+        // selected volume only afterwards, while keeping the original target pinned.
+        if action != .unmount, format == .ntfs, let reason = ntfsPreflight(policy.uid) {
+            return denied(reason)
+        }
         let query = VolumeQuery { executable, args, timeout in
             guard executable == Constants.diskUtilPath,
                   args == ["list", "-plist"] || args == ["apfs", "list", "-plist"] ||
@@ -40,6 +47,7 @@ enum RestrictedOperation {
         let inventory = query.identifyLoginVolumes(timing: timing, requirePhysical: true) {
             LoginInventory(targets: [(uuid, target)])
         }
+        if inventory.recheckTimedOut { return CommandResult(outcome: .volumeQueryTimedOut) }
         guard inventory.devicesByUUID[uuid] == [device], inventory.issues.isEmpty,
               let disk = inventory.candidates.first, disk.device == device, disk.fileSystemType == format.displayName else {
             return denied("无法确认唯一的外置卷、设备标识和文件系统")
@@ -57,7 +65,7 @@ enum RestrictedOperation {
             return denied("实际挂载点或目标挂载点冲突")
         }
         if action == .unmount { return unmount(device, execute: execute) }
-        guard let program = format.mountExecutable, access(program, X_OK) == 0 else {
+        if format != .ntfs && access(format.mountExecutable, X_OK) != 0 {
             return denied("系统挂载程序不可用")
         }
         var info = stat()
@@ -84,18 +92,36 @@ enum RestrictedOperation {
         var before = stat()
         guard fstat(original, &before) == 0, before.st_dev == info.st_dev, before.st_ino == info.st_ino,
               emptyDirectory(fd) else { return denied("目标挂载点已变化、非空或无法读取") }
+        if format == .ntfs && !currentNTFSTarget(target, pinned: before, uid: policy.uid) {
+            return denied("NTFS 目标挂载点已变化、非空或无法读取")
+        }
         switch action {
         case .check: return CommandResult(outcome: .exited(0))
         case .remountUnmount, .unmount: return unmount(device, execute: execute)
         case .mount:
-            // The helper execs the system driver directly. "." retains the checked directory even
-            // if its original name or any ancestor is replaced while launching the driver.
+            // All drivers inherit the checked directory. The NTFS wrapper uses
+            // the approved absolute path for volname and checks it against ".".
             let cwd = open(".", O_RDONLY | O_DIRECTORY | O_CLOEXEC)
             guard cwd >= 0 else { return denied("无法保存工作目录") }
             defer { _ = fchdir(cwd); close(cwd) }
             guard fchdir(fd) == 0 else { return denied("无法进入目标挂载点") }
-            return execute(program, ["-o", "nofollow,nodev,nosuid", "/dev/" + device, "."], 15)
+            if format == .ntfs {
+                return execute(format.mountExecutable, NTFSDriver.mountArguments(target: target, device: device), 15)
+            }
+            return execute(format.mountExecutable, ["-o", "nofollow,nodev,nosuid", "/dev/" + device, "."], 15)
         }
+    }
+
+    // Reopen the full path without following any symlink. The independent file
+    // description also starts the second emptiness check at offset zero.
+    static func currentNTFSTarget(_ target: String, pinned: stat, uid: uid_t) -> Bool {
+        let fd = open(target, directoryFlags)
+        guard fd >= 0 else { return false }
+        defer { close(fd) }
+        var current = stat()
+        return fstat(fd, &current) == 0 &&
+            pinned.st_dev == current.st_dev && pinned.st_ino == current.st_ino &&
+            safeDirectory(current, uid: uid, leaf: true) && safeACL(fd) && emptyDirectory(fd)
     }
 
     private static func unmount(_ device: String, execute: CommandExecuting) -> CommandResult {

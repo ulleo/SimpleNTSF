@@ -11,8 +11,10 @@ private func waitUntil(_ message: String, _ condition: () -> Bool) {
 }
 
 private final class ControlledQuery {
+    private let directory: URL
     private let lock = NSLock()
     private var pending: [(DiskInfo, DispatchSemaphore)] = []
+    init(directory: URL) { self.directory = directory }
     var requests: [DiskInfo] {
         lock.lock(); defer { lock.unlock() }
         return pending.map { $0.0 }
@@ -24,11 +26,11 @@ private final class ControlledQuery {
         var result = disk
         result.volumeName = "Confirmed Volume"
         result.device = "disk99s1"
-        result.currentMount = "/Volumes/Actual Location"
+        result.currentMount = directory.path + "/Actual Location"
         result.isMounted = true
         result.fileSystemType = "NTFS"
         // Query results must not be allowed to redefine the configured target.
-        result.mountPoint = "/Volumes/Not A Configured Target"
+        result.mountPoint = directory.path + "/Not A Configured Target"
         return result
     }
     func release(_ index: Int) {
@@ -50,7 +52,7 @@ struct RefreshRaceTests {
         let oldTarget = home.appendingPathComponent("Mounted/Old").path
         let newTarget = home.appendingPathComponent("Mounted/New").path
         try "\(uuid):\(oldTarget)\n".write(to: config, atomically: true, encoding: .utf8)
-        let query = ControlledQuery()
+        let query = ControlledQuery(directory: directory)
         let manager = DiskManager(configURL: config, queryDisk: query.query)
         var completed = 0
         var publications: [[DiskInfo]] = []
@@ -68,7 +70,7 @@ struct RefreshRaceTests {
         waitUntil("both requests must complete against the latest configuration") { completed == 2 }
         expect(!manager.isLoading, "latest publication must finish loading")
         expect(manager.disks.first?.mountPoint == newTarget, "latest configured target must survive stale query")
-        expect(manager.disks.first?.currentMount == "/Volumes/Actual Location", "actual mount must remain separate from configured target")
+        expect(manager.disks.first?.currentMount == directory.path + "/Actual Location", "actual mount must remain separate from configured target")
         print("PASS: editing during refresh rejects old results and completes all waiters with the latest configuration")
         manager.loadConfig { completed += 1 }
         waitUntil("query before deletion must begin") { query.requests.count == 3 }

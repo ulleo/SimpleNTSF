@@ -28,9 +28,13 @@ private final class Request {
     ]
     var apfs = plist(["Containers": []])
     var reads = 0
+    var timeoutAtRead: Int?
+    var listTimedOut = false
     var operations: [[String]] = []
     var onRead: () -> Void = {}
+    var onPreflight: () -> Void = {}
     var onMount: () -> Void = {}
+    var ntfsIssue: String? = NTFSDriver.missing
     var result = CommandResult(outcome: .exited(0))
 
     init() throws {
@@ -46,7 +50,11 @@ private final class Request {
         let source = devices[device]?["MountPoint"] as? String ?? ""
         let expected = ["unmount", "remount-unmount"].contains(action) ? [source] : []
         return RestrictedOperation.perform(arguments: arguments ?? [action, uuid, device, format, target] + expected,
-                                           policy: policy ?? self.policy, execute: execute)
+                                           policy: policy ?? self.policy, execute: execute) { uid in
+            expect(uid == getuid(), "check the approved account")
+            self.onPreflight()
+            return self.ntfsIssue
+        }
     }
 
     func reject(_ action: String, _ format: String = "exFAT", policy: MountPolicy? = nil, arguments: [String]? = nil) {
@@ -57,17 +65,21 @@ private final class Request {
 
     func execute(_ program: String, _ args: [String], _ timeout: TimeInterval) -> CommandResult {
         if program == "/usr/sbin/diskutil" && args.first != "unmount" {
-            if args == ["list", "-plist"] { return plist(["AllDisks": devices.keys.sorted()]) }
+            if args == ["list", "-plist"] {
+                if listTimedOut { return CommandResult(outcome: .timedOut) }
+                return plist(["AllDisks": devices.keys.sorted()])
+            }
             if args == ["apfs", "list", "-plist"] { return apfs }
             expect(args.count == 3 && args.prefix(2) == ["info", "-plist"], "only structured queries are allowed")
             if args[2] == device {
                 reads += 1
+                if reads == timeoutAtRead { return CommandResult(outcome: .timedOut) }
                 onRead()
             }
             return plist(devices[args[2]]!)
         }
         operations.append([program] + args)
-        if program.hasPrefix("/sbin/mount_") { onMount() }
+        if program.hasPrefix("/sbin/mount_") || program == NTFSDriver.executable { onMount() }
         return result
     }
 }
@@ -77,7 +89,11 @@ struct RestrictedOperationTests {
     static func main() throws {
         try approval()
         try identity()
+        try timedOutQuery()
         try changedSource()
+        try ntfsLaunchProbe()
+        try changedDuringNTFSPreflight()
+        try ntfsTargetAtLaunch()
         try directory()
         try directoryACLs()
         try commands()
@@ -207,6 +223,133 @@ struct RestrictedOperationTests {
         print("PASS: unmount requires the expected source and stops on a last-minute change")
     }
 
+    static func timedOutQuery() throws {
+        for action in ["check", "mount", "unmount", "remount-unmount"] {
+            let request = try Request()
+            if action != "mount" { request.devices[device]!["MountPoint"] = "/Volumes/Old" }
+            for read in [1, 2] {
+                request.timeoutAtRead = read
+                let result = request.run(action)
+                expect(result.outcome == .volumeQueryTimedOut && request.operations.isEmpty,
+                       "a timed-out volume query must be distinguishable from a failed \(action)")
+                expect(request.reads == read, "a timed-out device query must not be retried")
+            }
+            request.listTimedOut = true
+            expect(request.run(action).outcome == .volumeQueryTimedOut && request.reads == 0 && request.operations.isEmpty,
+                   "a timed-out inventory must stop the caller from requerying the selected device")
+        }
+        print("PASS: a timeout during discovery or the final identity check prevents all operations")
+    }
+
+    static func ntfsLaunchProbe() throws {
+        let request = try Request()
+        request.devices[device]!["FilesystemType"] = "ntfs"
+        request.devices[device]!["MountPoint"] = "/Volumes/Old"
+        let version = Data("macFUSE mount version 5.5.0\n".utf8)
+        let driver = CommandResult(outcome: .exited(0), stdout: Data("ntfs-3g external FUSE 29".utf8))
+        let usage = CommandResult(outcome: .exited(64), stderr: version)
+        func probe(_ fuse: CommandResult, wrapper: CommandResult? = nil) -> String? {
+            var calls: [[String]] = []
+            let issue = NTFSDriver.probeLaunch { path, args, timeout in
+                expect(timeout > 0 && timeout <= 5, "bound the device-free probes")
+                calls.append([path] + args)
+                return calls.count == 1 ? (wrapper ?? driver) : fuse
+            }
+            var expected = [[MountPolicy.directory + "/mount_ntfs", "--version"]]
+            if wrapper == nil {
+                expected.append(["/Library/Filesystems/macfuse.fs/Contents/Resources/mount_macfuse", "-v"])
+            }
+            expect(calls == expected, "probe the wrapper and macFUSE helper directly, without a device")
+            return issue
+        }
+        expect(probe(usage) == nil, "macFUSE 5.5 prints the version with EX_USAGE")
+        expect(probe(CommandResult(outcome: .exited(0), stdout: version)) == nil, "accept a successful version probe")
+        expect(probe(usage, wrapper: CommandResult(outcome: .timedOut)) != nil, "stop after a failed wrapper")
+        for failure in [CommandResult(outcome: .launchFailed("Operation not permitted")),
+                        CommandResult(outcome: .exited(64)), CommandResult(outcome: .exited(1), stderr: version),
+                        CommandResult(outcome: .timedOut, stdout: version),
+                        CommandResult(outcome: .exited(64), stderr: version, processExited: false),
+                        CommandResult(outcome: .exited(0), stdout: version, outputComplete: false)] {
+            request.ntfsIssue = probe(failure)
+            expect(request.ntfsIssue?.contains("macFUSE") == true, "diagnose a blocked macFUSE helper")
+            request.reject("remount-unmount", "NTFS")
+            expect(request.reads == 0, "failed probe stops before device discovery and unmount")
+        }
+        print("PASS: verify macFUSE launch before detaching an NTFS volume")
+    }
+
+    static func changedDuringNTFSPreflight() throws {
+        for action in ["check", "mount", "remount-unmount"] {
+            let request = try Request()
+            request.devices[device]!["FilesystemType"] = "ntfs"
+            if action == "remount-unmount" { request.devices[device]!["MountPoint"] = "/Volumes/Old" }
+            request.ntfsIssue = nil
+            request.onPreflight = { [unowned request] in request.devices[device]!["VolumeUUID"] = other }
+            request.reject(action, "NTFS")
+            request.devices[device]!["VolumeUUID"] = uuid
+            request.onPreflight = { [unowned request] in request.devices["disk4"]!["VirtualOrPhysical"] = "Virtual" }
+            request.reject(action, "NTFS")
+            request.devices["disk4"]!["VirtualOrPhysical"] = "Physical"
+            if action != "check" {
+                request.onPreflight = { [unowned request] in request.devices[device]!["MountPoint"] = "/Volumes/New" }
+                request.reject(action, "NTFS")
+            }
+        }
+        let request = try Request()
+        request.devices[device]!["FilesystemType"] = "ntfs"
+        request.devices[device]!["MountPoint"] = "/Volumes/Old"
+        request.ntfsIssue = nil
+        let target = request.target
+        request.onPreflight = {
+            try! files.moveItem(atPath: target, toPath: target + "-old")
+            try! files.createDirectory(atPath: target, withIntermediateDirectories: false)
+        }
+        request.reject("remount-unmount", "NTFS")
+        request.onPreflight = { try! Data("late".utf8).write(to: URL(fileURLWithPath: target + "/late")) }
+        request.reject("remount-unmount", "NTFS")
+        print("PASS: verify identity, physical origin and both mount points after the NTFS probe")
+    }
+
+    static func ntfsTargetAtLaunch() throws {
+        let cwd = files.currentDirectoryPath
+        for replaceParent in [false, true] {
+            let request = try Request()
+            request.devices[device]!["FilesystemType"] = "ntfs"
+            request.ntfsIssue = nil
+            let target = request.target
+            let replaced = replaceParent ? request.home + "/Mounted" : target
+            var original = stat()
+            expect(stat(target, &original) == 0, "record the approved target's identity")
+            func stillApproved() -> Bool {
+                RestrictedOperation.currentNTFSTarget(target, pinned: original, uid: getuid())
+            }
+            var launched = false
+            request.onMount = {
+                launched = true
+                expect(stillApproved(), "matching empty directory")
+                let file = target + "/late"
+                try! Data("data".utf8).write(to: URL(fileURLWithPath: file))
+                expect(!stillApproved(), "recheck directory contents")
+                try! files.removeItem(atPath: file)
+                try! files.moveItem(atPath: replaced, toPath: replaced + "-old")
+                try! files.createSymbolicLink(atPath: replaced, withDestinationPath: replaced + "-old")
+                expect(!stillApproved(), "reject a link even to the original directory")
+                try! files.removeItem(atPath: replaced)
+                try! files.createDirectory(atPath: target, withIntermediateDirectories: true)
+                expect(!stillApproved(), "reject a new directory under the old name")
+                var current = stat(), replacement = stat()
+                expect(stat(".", &current) == 0 && stat(target, &replacement) == 0 &&
+                       current.st_dev == original.st_dev && current.st_ino == original.st_ino &&
+                       current.st_ino != replacement.st_ino, "NTFS wrapper inherits the checked directory")
+            }
+            request.result = CommandResult(outcome: .exited(1))
+            expect(request.run("mount", "NTFS").outcome == .exited(1) && launched &&
+                   request.operations.count == 1 && files.currentDirectoryPath == cwd,
+                   "return wrapper failure once and restore the working directory")
+        }
+        print("PASS: pin the NTFS target during launch despite a same-name directory or parent replacement")
+    }
+
     static func directoryACLs() throws {
         let request = try Request()
         // Use a synthetic principal so the fixture never grants another local user write access.
@@ -245,6 +388,23 @@ struct RestrictedOperationTests {
         expect(request.run("remount-unmount").success && request.operations == unmount, "only ordinary unmount")
         request.devices[device]!["FilesystemType"] = "ntfs"
         for action in ["check", "remount-unmount", "mount"] { request.reject(action, "NTFS") }
+        request.ntfsIssue = nil
+        expect(request.run("check", "NTFS").success && request.operations.isEmpty, "NTFS readiness is non-mutating")
+        expect(request.run("remount-unmount", "NTFS").success && request.operations == unmount,
+               "NTFS remount requires ordinary unmount after the driver check")
+        request.devices[device]!["MountPoint"] = nil
+        expect(request.run("mount", "NTFS").success && request.operations.count == 1, "one NTFS mount")
+        let invocation = request.operations[0]
+        expect(invocation == [MountPolicy.directory + "/mount_ntfs", "/dev/" + device, request.target],
+               "mount_ntfs receives just the device and approved target, as in v1.3.0")
+        for suffix in [",modules=example", "\\", ",\u{301}", "\\\u{301}"] {
+            let target = request.target + suffix
+            let policy = MountPolicy(uid: getuid(), home: request.home, targets: [uuid: target])
+            request.reject("check", "NTFS", policy: policy, arguments: ["check", uuid, device, "NTFS", target])
+        }
+        request.ntfsIssue = NTFSDriver.missing
+        request.reject("mount", "NTFS")
+        request.devices[device]!["MountPoint"] = "/Volumes/Old"
         try files.removeItem(atPath: request.target)
         expect(request.run("unmount", "NTFS").success && request.operations == unmount,
                "ordinary NTFS unmount does not require an empty destination or third-party driver")

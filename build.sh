@@ -29,7 +29,7 @@ swiftc -sdk "$SDK" -target arm64-apple-macos12.0 -O -whole-module-optimization \
     "$SCRIPT_DIR/Helper/UMTHelper.swift" \
     "$SOURCES_DIR/Models"/{DiskInfo,DiscoveredVolume,LoginInventory}.swift \
     "$SOURCES_DIR/Utilities"/{Constants,MountPoint}.swift \
-    "$SOURCES_DIR/Services"/{CommandRunner,LoginMountPoint,MountPolicy,RestrictedOperation,VolumeQuery}.swift \
+    "$SOURCES_DIR/Services"/{CommandRunner,LoginMountPoint,MountPolicy,NTFSDriver,RestrictedOperation,VolumeQuery}.swift \
     -o "$STAGING_DIR/umtHelper"
 codesign --force --sign - --identifier "$BUNDLE_ID.helper" --options runtime "$STAGING_DIR/umtHelper"
 
