@@ -3,7 +3,7 @@ import os.log
 
 // MARK: - Logger
 
-private let logger = Logger(subsystem: "com.simplentfs.app", category: "DiskManager")
+private let logger = Logger(subsystem: "com.ulleo.umt", category: "DiskManager")
 
 private struct OperationExecution {
     var success: Bool
@@ -56,7 +56,7 @@ class DiskManager: ObservableObject {
             
             if !FileManager.default.fileExists(atPath: configPath) {
                 let defaultContent = """
-                # SimpleNTFS 配置文件
+                # umt 配置文件
                 # 格式：UUID:挂载点路径
                 # 使用 diskutil info /dev/diskXsY | grep "Volume UUID" 获取 UUID
                 
@@ -701,7 +701,7 @@ class DiskManager: ObservableObject {
     /// A failed write or permission change therefore cannot partially commit a save.
     private func writeConfiguration(_ content: String) throws {
         let destination = URL(fileURLWithPath: configPath)
-        let temporary = destination.deletingLastPathComponent().appendingPathComponent(".simplentfs-" + UUID().uuidString)
+        let temporary = destination.deletingLastPathComponent().appendingPathComponent(".umt-" + UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: temporary) }
         try Data(content.utf8).write(to: temporary, options: .withoutOverwriting)
         try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: temporary.path)

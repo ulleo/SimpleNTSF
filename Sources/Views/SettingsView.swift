@@ -70,7 +70,7 @@ struct SettingsView: View {
                         feedback("上次操作授权失败：" + authorizationFailures.sorted(by: { $0.key < $1.key }).map(\.value).joined(separator: "、"), color: .orange)
                     }
                     Divider()
-                    row("externaldrive.fill", "可移除宗卷访问", "首次访问时请核对提示中的应用名。若已拒绝，到“文件和文件夹”中允许 SimpleNTFS 访问可移除宗卷。") {
+                    row("externaldrive.fill", "可移除宗卷访问", "首次访问时请核对提示中的应用名。若已拒绝，到“文件和文件夹”中允许 umt 访问可移除宗卷。") {
                         Button("隐私设置 ↗") { openSettings("com.apple.preference.security?Privacy_FilesAndFolders") }
                     }
                     Divider()
@@ -99,9 +99,9 @@ struct SettingsView: View {
 
                 if let error = settingsError { Text(error).foregroundColor(.orange) }
                 HStack {
-                    Text("SimpleNTFS  v\(Constants.appVersion)").foregroundColor(.secondary)
+                    Text("umt · ulleo Mount Tool  v\(Constants.appVersion)").foregroundColor(.secondary)
                     Spacer()
-                    Link("项目主页 ↗", destination: URL(string: "https://github.com/ulleo/SimpleNTSF")!)
+                    Link("项目主页 ↗", destination: URL(string: "https://github.com/ulleo/umt")!)
                 }
                 .font(.callout)
             }
@@ -111,7 +111,7 @@ struct SettingsView: View {
         .sheet(isPresented: Binding(get: { proposal != nil }, set: { if !$0 { proposal = nil } })) {
             if let policy = proposal { approvalSheet(policy) }
         }
-        .alert("撤销 SimpleNTFS 挂载授权？", isPresented: $confirmRevocation) {
+        .alert("撤销 umt 挂载授权？", isPresented: $confirmRevocation) {
             Button("取消", role: .cancel) {}
             Button("撤销授权", role: .destructive) { permissions.revoke() }.disabled(busy)
         } message: {

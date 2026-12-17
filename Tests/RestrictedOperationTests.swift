@@ -18,7 +18,7 @@ private func plist(_ value: [String: Any]) -> CommandResult {
 }
 
 private final class Request {
-    let home = files.homeDirectoryForCurrentUser.appendingPathComponent(".simplentfs-restricted-" + UUID().uuidString).path
+    let home = files.homeDirectoryForCurrentUser.appendingPathComponent(".umt-restricted-" + UUID().uuidString).path
     var target: String { home + "/Mounted/\u{301}Café: Data  " }
     var policy: MountPolicy { MountPolicy(uid: getuid(), home: home, targets: [uuid: target]) }
     var devices: [String: [String: Any]] = [

@@ -1,7 +1,7 @@
 import Darwin
 import Foundation
 
-/// Recognize only SimpleNTFS's dedicated rule. Runtime authorization still depends on sudo.
+/// Recognize only umt's dedicated rule. Runtime authorization still depends on sudo.
 enum PermissionConfiguration {
     enum Status: Equatable {
         case missing

@@ -78,6 +78,10 @@ struct LoginTask {
                     state.session = current
                     try save(state)
                 }
+                do { try (item as? LegacyLoginItem)?.updateRenamedApplication() }
+                catch {
+                    return LoginSetting(isOn: true, status: .failure("登录项未更新。请将 umt 放回原安装目录并检查登录项配置。"))
+                }
                 switch status {
                 case .enabled:
                     if !state.approved {

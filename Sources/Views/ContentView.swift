@@ -112,7 +112,7 @@ struct ContentView: View {
                     .background(LinearGradient(colors: [.cyan, .blue, .indigo], startPoint: .topLeading, endPoint: .bottomTrailing))
                     .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
                     .shadow(color: .blue.opacity(0.18), radius: 4, y: 2)
-                Text("SimpleNTFS").font(.system(size: 19, weight: .bold))
+                Text("umt").font(.system(size: 19, weight: .bold))
                 Spacer()
             }
             .padding(.horizontal, 22)

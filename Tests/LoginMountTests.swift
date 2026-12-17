@@ -46,7 +46,7 @@ private final class Login: LoginItem {
     func unregister() { status = .notRegistered }
 
     let root = FileManager.default.homeDirectoryForCurrentUser
-        .appendingPathComponent(".simplentfs-login-mount-" + UUID().uuidString)
+        .appendingPathComponent(".umt-login-mount-" + UUID().uuidString)
     var config: URL { root.appendingPathComponent(Constants.configFileName) }
     var task: LoginTask { LoginTask(directory: root, item: self, session: { self.session }) }
     var session = "before"

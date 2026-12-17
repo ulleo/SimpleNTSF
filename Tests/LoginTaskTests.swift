@@ -67,7 +67,7 @@ struct LoginTaskTests {
         print("PASS: automatic mounting defaults off and starts once on the next login")
         session = "third"
         let manual = login().launch(arguments: [], launchedByAgent: false) { _ in runs += 1 }
-        precondition(manual == .openWindow && runs == 1, "opening SimpleNTFS must only show the window")
+        precondition(manual == .openWindow && runs == 1, "opening umt must only show the window")
         let command = login().launch(arguments: ["--mount-at-login"], launchedByAgent: false) { _ in runs += 1 }
         precondition(command == .exit && runs == 1, "an argument alone must not impersonate login")
         _ = login().setting()
@@ -161,7 +161,7 @@ struct LoginTaskTests {
         let template = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
             .appendingPathComponent("Resources/com.local.simplentfs.login.plist")
         let plist = directory.appendingPathComponent("LaunchAgents/com.local.simplentfs.login.plist")
-        let executable = directory.appendingPathComponent("Simple NTFS.app/Contents/MacOS/SimpleNTFS")
+        let executable = directory.appendingPathComponent("My Apps/umt.app/Contents/MacOS/umt")
         try FileManager.default.createDirectory(at: executable.deletingLastPathComponent(), withIntermediateDirectories: true)
         try FileManager.default.copyItem(at: Bundle.main.executableURL!, to: executable)
         let legacy = LoginTask.loginItem(plist: plist, template: template, executable: executable) { path, arguments, _ in
@@ -198,9 +198,35 @@ struct LoginTaskTests {
         precondition(properties["RunAtLoad"] as? Bool == true && properties["KeepAlive"] == nil)
         let arguments = properties["ProgramArguments"] as! [String]
         let environment = properties["EnvironmentVariables"] as! [String: String]
+        precondition(arguments == ["umt", "--mount-at-login"] && environment == ["UMT_LOGIN_AGENT": "1"])
+        var previous = properties
+        previous["Program"] = directory.appendingPathComponent("My Apps/SimpleNTFS.app/Contents/MacOS/SimpleNTFS").path
+        previous["ProgramArguments"] = ["SimpleNTFS", "--mount-at-login"]
+        previous["EnvironmentVariables"] = ["SIMPLENTFS_LOGIN_AGENT": "1"]
+        func installPrevious(_ fields: [String: Any]) throws -> Data {
+            let data = try PropertyListSerialization.data(fromPropertyList: fields, format: .xml, options: 0)
+            try data.write(to: plist, options: .atomic)
+            return data
+        }
+        var custom = previous
+        custom["KeepAlive"] = true
+        let original = try installPrevious(custom)
+        guard case .failure = olderMac.setting().status else { fatalError("custom login item must be flagged") }
+        let untouched = try Data(contentsOf: plist)
+        precondition(untouched == original, "do not replace customized agents")
+        _ = try installPrevious(previous)
+        loaded = false
+        precondition(olderMac.setting().status == .disabledBySystem && !loaded)
+        let migrated = try PropertyListSerialization.propertyList(from: Data(contentsOf: plist), format: nil) as! NSDictionary
+        precondition(migrated.isEqual(to: properties), "upgrade must point at umt and retain the one-shot arguments")
+        loaded = true
+        precondition(olderMac.setting().status == .normal)
+        _ = olderMac.launch(arguments: Array(arguments.dropFirst()), launchedByAgent: true) { _ in runs += 1 }
+        precondition(runs == 3, "upgrading must not replay this login")
+        print("PASS: upgrade redirects the old agent without re-enabling it, replacing custom settings or replaying work")
         session = "eighth"
         let action = olderMac.launch(arguments: Array(arguments.dropFirst()),
-                                     launchedByAgent: environment["SIMPLENTFS_LOGIN_AGENT"] == "1") { _ in runs += 1 }
+                                     launchedByAgent: environment["UMT_LOGIN_AGENT"] == "1") { _ in runs += 1 }
         precondition(action == .exit && runs == 4)
         precondition(!olderMac.setEnabled(false).isOn && !loaded && !FileManager.default.fileExists(atPath: plist.path))
         print("PASS: locally signed builds use a one-shot user agent and unregister cleanly")
