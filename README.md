@@ -1,10 +1,23 @@
-# SimpleNTFS
+# umt
 
-SimpleNTFS 是一个 SwiftUI macOS 卷挂载管理工具，保存卷 UUID 与目标挂载点，显示实际挂载状态，并协调挂载、卸载和重新挂载。应用管理的是文件系统卷；同一块物理硬盘可以包含多个卷。
+**umt**（ulleo Mount Tool，原 SimpleNTFS）帮你在 Mac 上为外置卷指定固定的挂载目录。它按卷 UUID 记住目标挂载点，并显示卷的实际位置。一块硬盘上的不同卷可以分别设置。
 
-## 下载
+你可以手动挂载，也可以开启登录后自动挂载。登录时未连接的卷会跳过，之后接入再手动处理。当前版本支持挂载 HFS+、APFS、exFAT 和 FAT32 卷。**NTFS 卷仅支持查看和普通卸载。**
 
-[下载 v1.3.0（Apple Silicon）](https://github.com/ulleo/SimpleNTSF/releases/download/v1.3.0/SimpleNTFS.zip)，解压后将 `SimpleNTFS.app` 放入“应用程序”。发布包未进行 Developer ID 签名或 Apple 公证；macOS 可能阻止首次打开。版本变化和 SHA-256 校验文件见 [发布页](https://github.com/ulleo/SimpleNTSF/releases/tag/v1.3.0)。
+## 安装与升级
+
+目前请从[源码构建](#构建) `umt.app`，将它放在固定位置，例如 `~/Applications/`。初次使用时，请先手动打开一次，核对配置和系统权限。
+
+### 从 SimpleNTFS 升级
+
+1. 等待挂载操作结束，退出旧版。备份 `~/.SimpleNTFS/`。如果存在 `~/Library/LaunchAgents/com.local.simplentfs.login.plist`，也一并备份。
+2. 把 `umt.app` 放到原来 `SimpleNTFS.app` 所在的目录，打开 **umt**。首次运行会将旧配置目录改名为 `~/.umt/`，并将 `ntfs-disks.conf` 改名为 `volumes.conf`。挂载记录、登录开关和待显示的通知一起保留。
+3. 核对卷列表和“登录后自动挂载”开关。已开启时，umt 会更新旧版生成的标准用户登录项，指向同一安装目录下的新程序，下次登录生效。自定义登录项需自行核对。若打算更换安装目录，请在旧版关闭开关，移到新位置后再开启。
+4. 已批准的受限挂载授权继续有效。macOS 可能再次询问本地签名版的可移除宗卷访问权限。确认打开的是新程序后再允许。完成升级后请避免交替使用新旧版本。
+
+### 历史版本
+
+[下载旧版 SimpleNTFS v1.3.0（Apple Silicon）](https://github.com/ulleo/umt/releases/download/v1.3.0/SimpleNTFS.zip)，解压后将 `SimpleNTFS.app` 放入“应用程序”。发布包未进行 Developer ID 签名或 Apple 公证；macOS 可能阻止首次打开。版本变化和 SHA-256 校验文件见 [发布页](https://github.com/ulleo/umt/releases/tag/v1.3.0)。
 
 **v1.3.0 下载包不含受限挂载助手和“登录后自动挂载”。** 下文介绍[当前源码构建](#构建)。从旧版升级后，请在[设置与权限](#配置与权限)中更新或撤销旧授权。仅替换应用会保留原有免密规则。
 
@@ -68,7 +81,7 @@ SimpleNTFS 是一个 SwiftUI macOS 卷挂载管理工具，保存卷 UUID 与目
 
 ## 配置与权限
 
-在侧栏打开“设置与权限”（⌘,），可管理受限挂载授权，或前往 macOS 管理可移除宗卷访问、登录项和通知。曾拒绝访问的用户可在隐私设置的“文件和文件夹”中检查 SimpleNTFS。
+在侧栏打开“设置与权限”（⌘,），可管理受限挂载授权，或前往 macOS 管理可移除宗卷访问、登录项和通知。曾拒绝访问的用户可在隐私设置的“文件和文件夹”中检查 umt。
 
 ### 授权与撤销
 
@@ -84,7 +97,7 @@ SimpleNTFS 是一个 SwiftUI macOS 卷挂载管理工具，保存卷 UUID 与目
 
 ### 挂载配置文件
 
-挂载配置仍保存在 `~/.SimpleNTFS/ntfs-disks.conf`，旧文件无需迁移。
+挂载配置保存在 `~/.umt/volumes.conf`。同时存在新旧配置时，umt 读取新文件，不合并两份内容。若新目录已存在但没有配置，且旧目录仍有挂载配置，umt 会暂停迁移。请先退出应用，备份两个目录，核对新目录中没有需要使用的文件后将它改名，再打开 umt。
 
 ```text
 # 格式：UUID:目标挂载点
@@ -101,7 +114,7 @@ UUID 不区分大小写。以第一个冒号分隔 UUID 与路径，路径中的
 ./build.sh
 ```
 
-默认写入 `.build/SimpleNTFS` 和 `apps/SimpleNTFS.app`。仅在编译成功后更新产物，不清空整个构建目录。脚本自动收集源码，保留 `arm64-apple-macos12.0` 目标，不额外开启 Swift 6 严格并发模式。
+默认写入 `.build/umt` 和 `apps/umt.app`。仅在编译成功后更新产物，不清空整个构建目录。脚本自动收集源码，保留 `arm64-apple-macos12.0` 目标，不额外开启 Swift 6 严格并发模式。
 
 可通过 `SDKROOT` 指定 SDK。本次环境的默认 SDK 27 缺少 SwiftUI 宏插件，使用已安装的 SDK 26.5 编译通过；其他环境请使用本机有效的 SDK 路径：
 
@@ -112,14 +125,16 @@ SDKROOT=/Library/Developer/CommandLineTools/SDKs/MacOSX26.5.sdk ./build.sh
 需要隔离打包时，同时指定构建目录与 `.app` 输出位置，避免替换现有应用：
 
 ```bash
-validation_dir="$(mktemp -d "${TMPDIR:-/tmp}/simplentfs-validation.XXXXXX")"
-SIMPLENTFS_BUILD_DIR="$validation_dir/build" \
-SIMPLENTFS_APP_DIR="$validation_dir/SimpleNTFS.app" \
+validation_dir="$(mktemp -d "${TMPDIR:-/tmp}/umt-validation.XXXXXX")"
+UMT_BUILD_DIR="$validation_dir/build" \
+UMT_APP_DIR="$validation_dir/umt.app" \
 SDKROOT=/Library/Developer/CommandLineTools/SDKs/MacOSX26.5.sdk \
 ./build.sh
 ```
 
-打包时会嵌入登录项配置和受限挂载助手，并进行本地 ad hoc 签名，未进行发行签名或公证。打包不会启动应用或安装系统授权。启动应用会执行实际磁盘查询。
+构建脚本也接受旧变量 `SIMPLENTFS_BUILD_DIR` 和 `SIMPLENTFS_APP_DIR`，同时设置时优先使用 `UMT_` 开头的变量。
+
+应用包内含登录项和 `Contents/Helpers/umtHelper`。为沿用系统设置和管理员已批准的权限，应用标识 `com.local.simplentfs`、登录项标识和[系统助手安装路径](#授权与撤销)保持不变。打包使用本地临时签名，不进行发行签名或公证，也不会启动应用或安装系统授权。启动应用会执行实际磁盘查询。
 
 ## 自动化测试
 

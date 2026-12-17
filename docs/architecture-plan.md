@@ -1,4 +1,4 @@
-# SimpleNTFS 架构修改计划
+# umt 架构修改计划（原 SimpleNTFS）
 
 基于 2026-10-18 对 `71c4d6f`（v1.2.1）的审查。建议先修复可见的状态错误，再逐步集中状态管理、命令执行、磁盘查询与挂载能力规则。每阶段单独验证和提交，使结构调整不掩盖行为变化。
 
@@ -142,19 +142,19 @@
 
 | 任务 | 交付行为 | 阻塞项 |
 | --- | --- | --- |
-| [#1](https://github.com/ulleo/SimpleNTSF/issues/1) | 刷新完成时正确更新卷列表 | 无 |
-| [#2](https://github.com/ulleo/SimpleNTSF/issues/2) | 保存挂载配置后保持状态一致 | #1 |
-| [#3](https://github.com/ulleo/SimpleNTSF/issues/3) | 修复旧权限配置误判 | 无 |
-| [#4](https://github.com/ulleo/SimpleNTSF/issues/4) | 防止旧刷新覆盖新配置 | #1、#2 |
-| [#5](https://github.com/ulleo/SimpleNTSF/issues/5) | 明确显示卷状态未确认 | #4 |
-| [#6](https://github.com/ulleo/SimpleNTSF/issues/6) | 单卷操作结束后核实实际状态 | #5 |
-| [#7](https://github.com/ulleo/SimpleNTSF/issues/7) | 批量操作继续执行并汇总结果 | #6 |
-| [#8](https://github.com/ulleo/SimpleNTSF/issues/8) | 磁盘查询在异常情况下可靠结束 | #5 |
-| [#9](https://github.com/ulleo/SimpleNTSF/issues/9) | 新增扫描与列表刷新共享卷信息 | #8 |
-| [#10](https://github.com/ulleo/SimpleNTSF/issues/10) | 挂载与卸载可靠处理命令异常 | #6、#8 |
-| [#11](https://github.com/ulleo/SimpleNTSF/issues/11) | 权限配置可靠处理成功、取消与失败 | #3、#8 |
-| [#12](https://github.com/ulleo/SimpleNTSF/issues/12) | 统一文件系统挂载能力与权限规则 | #3、#9、#10 |
-| [#13](https://github.com/ulleo/SimpleNTSF/issues/13) | 完成兼容性回归与交付说明 | #7、#11、#12 |
+| [#1](https://github.com/ulleo/umt/issues/1) | 刷新完成时正确更新卷列表 | 无 |
+| [#2](https://github.com/ulleo/umt/issues/2) | 保存挂载配置后保持状态一致 | #1 |
+| [#3](https://github.com/ulleo/umt/issues/3) | 修复旧权限配置误判 | 无 |
+| [#4](https://github.com/ulleo/umt/issues/4) | 防止旧刷新覆盖新配置 | #1、#2 |
+| [#5](https://github.com/ulleo/umt/issues/5) | 明确显示卷状态未确认 | #4 |
+| [#6](https://github.com/ulleo/umt/issues/6) | 单卷操作结束后核实实际状态 | #5 |
+| [#7](https://github.com/ulleo/umt/issues/7) | 批量操作继续执行并汇总结果 | #6 |
+| [#8](https://github.com/ulleo/umt/issues/8) | 磁盘查询在异常情况下可靠结束 | #5 |
+| [#9](https://github.com/ulleo/umt/issues/9) | 新增扫描与列表刷新共享卷信息 | #8 |
+| [#10](https://github.com/ulleo/umt/issues/10) | 挂载与卸载可靠处理命令异常 | #6、#8 |
+| [#11](https://github.com/ulleo/umt/issues/11) | 权限配置可靠处理成功、取消与失败 | #3、#8 |
+| [#12](https://github.com/ulleo/umt/issues/12) | 统一文件系统挂载能力与权限规则 | #3、#9、#10 |
+| [#13](https://github.com/ulleo/umt/issues/13) | 完成兼容性回归与交付说明 | #7、#11、#12 |
 
 发布时可直接开始 #1 和 #3。`ready-for-agent` 表示任务描述足够明确，并不表示已解除阻塞；执行前应检查 GitHub 中所有阻塞项是否已完成。
 
