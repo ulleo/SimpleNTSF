@@ -1,87 +1,81 @@
+import Darwin
 import Foundation
 
-/// Checks only the explicit rules supported in the app's dedicated sudoers file.
-/// This is not an effective-sudo-policy evaluator: runtime authorization remains separate.
+/// Recognize only SimpleNTFS's dedicated rule. Runtime authorization still depends on sudo.
 enum PermissionConfiguration {
     enum Status: Equatable {
         case missing
         case unreadable
         case incomplete(missingCommands: [String])
         case unsupported
+        case legacy
         case configured
 
         var message: String {
             switch self {
             case .missing: return "尚未配置免密码权限"
-            case .unreadable: return "无法读取权限配置，请重新配置"
+            case .unreadable: return "无法读取权限配置，权限状态未确认"
             case .incomplete(let missing): return "权限配置缺少或不兼容：" + missing.joined(separator: "、")
-            case .unsupported: return "权限配置包含无法核实的规则，请重新配置"
-            case .configured: return "配置内容符合预期"
+            case .unsupported: return "无法核实专用权限文件，请管理员检查是否存在其他用户或自定义规则"
+            case .legacy: return "旧版规则允许直接运行磁盘命令，请管理员确认迁移到受限挂载助手或撤销授权"
+            case .configured: return "受限挂载助手的权限规则符合预期"
             }
         }
     }
 
     enum GenerationError: LocalizedError {
         case unsupportedUsername
-        var errorDescription: String? { "当前用户名不适用于权限配置；未修改用户名或请求授权" }
+        var errorDescription: String? { "当前用户名不适用于权限配置，未修改用户名或请求授权" }
     }
 
     static func generatedContent(username: String) throws -> String {
-        guard validUsername(username) else { throw GenerationError.unsupportedUsername }
-        let commands = VolumeFileSystem.requiredPermissionCommands.joined(separator: ", ")
-        // Both system mount and NTFS drivers may invoke helpers. Explicit EXEC overrides inherited NOEXEC.
-        return "\(username) ALL=(ALL) NOPASSWD: EXEC: \(commands)\n"
+        // Uppercase identifiers can name sudoers aliases, including ALL.
+        guard username.range(of: #"\A[A-Za-z0-9_][A-Za-z0-9_.-]*\z"#, options: .regularExpression) != nil,
+              username.range(of: #"\A[A-Z][A-Z0-9_]*\z"#, options: .regularExpression) == nil
+        else { throw GenerationError.unsupportedUsername }
+        return "\(username) ALL=(root) NOPASSWD: NOSETENV: EXEC: \(MountPolicy.executable)\n"
+    }
+
+    /// These literal combinations were emitted by earlier releases. Never accept arbitrary
+    /// command lists or the old shared %admin grant for automatic replacement.
+    static func legacyRules(username: String) -> [String] {
+        let prefix = "\(username) ALL=(ALL) NOPASSWD: "
+        return [
+            "NOEXEC: /opt/homebrew/bin/ntfs-3g, /usr/sbin/diskutil",
+            "NOEXEC: /opt/homebrew/sbin/mount_ntfs, /usr/sbin/diskutil",
+            "NOEXEC: /opt/homebrew/sbin/mount_ntfs, /sbin/mount, /usr/sbin/diskutil",
+            "EXEC: /opt/homebrew/sbin/mount_ntfs, /sbin/mount, /usr/sbin/diskutil"
+        ].map { prefix + $0 }
     }
 
     static func status(fileURL: URL = URL(fileURLWithPath: Constants.sudoersFilePath), username: String = NSUserName()) -> Status {
-        guard FileManager.default.fileExists(atPath: fileURL.path) else { return .missing }
-        guard let content = try? String(contentsOf: fileURL, encoding: .utf8) else { return .unreadable }
+        let descriptor = open(fileURL.path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK)
+        guard descriptor >= 0 else { return errno == ENOENT ? .missing : .unreadable }
+        let file = FileHandle(fileDescriptor: descriptor, closeOnDealloc: true)
+        defer { try? file.close() }
+        var info = stat()
+        guard fstat(descriptor, &info) == 0, info.st_mode & S_IFMT == S_IFREG, info.st_size <= 4096,
+              let bytes = try? file.read(upToCount: 4097), bytes.count == info.st_size,
+              let content = String(data: bytes, encoding: .utf8) else { return .unreadable }
         return status(content: content, username: username)
     }
 
     static func status(content: String, username: String = NSUserName()) -> Status {
-        guard validUsername(username) else { return .unsupported }
-        let required = VolumeFileSystem.requiredPermissionCommands
-        var allowed: [String: Bool] = [:]
-        let header = try! NSRegularExpression(pattern: "^([A-Za-z0-9_][A-Za-z0-9_.-]*)\\s+ALL\\s*=\\s*\\((ALL|root)\\)\\s+(.+)$")
-        for rawLine in content.components(separatedBy: .newlines) {
-            let trimmed = rawLine.trimmingCharacters(in: .whitespaces)
-            if trimmed.hasPrefix("#include") || trimmed.hasPrefix("@") || trimmed.range(of: "^#[0-9]", options: .regularExpression) != nil { return .unsupported }
-            let line = trimmed.components(separatedBy: "#")[0].trimmingCharacters(in: .whitespaces)
-            if line.isEmpty { continue }
-            guard !line.contains("\\"), let match = header.firstMatch(in: line, range: NSRange(line.startIndex..., in: line)),
-                  let userRange = Range(match.range(at: 1), in: line), let listRange = Range(match.range(at: 3), in: line) else { return .unsupported }
-            // Explicit unrelated usernames do not apply; groups/aliases/Defaults are outside this subset.
-            guard String(line[userRange]) != "ALL" else { return .unsupported }
-            guard String(line[userRange]) == username else { continue }
-            var passwordFree = false
-            var allowsHelpers = true
-            for rawItem in line[listRange].components(separatedBy: ",") {
-                var item = rawItem.trimmingCharacters(in: .whitespaces)
-                while let colon = item.firstIndex(of: ":") {
-                    let tag = String(item[..<colon]).trimmingCharacters(in: .whitespaces)
-                    switch tag {
-                    case "NOPASSWD": passwordFree = true
-                    case "PASSWD": passwordFree = false
-                    case "EXEC": allowsHelpers = true
-                    case "NOEXEC": allowsHelpers = false
-                    default: return .unsupported
-                    }
-                    item = String(item[item.index(after: colon)...]).trimmingCharacters(in: .whitespaces)
-                }
-                let denied = item.hasPrefix("!")
-                if denied { item.removeFirst(); item = item.trimmingCharacters(in: .whitespaces) }
-                let parts = item.split(whereSeparator: { $0.isWhitespace })
-                guard let path = parts.first.map(String.init), path.hasPrefix("/"),
-                      !item.contains(where: { "*?[]\\".contains($0) }) else { return .unsupported }
-                if required.contains(path) {
-                    // Arguments restrict a rule; they cannot satisfy all app operations.
-                    allowed[path] = !denied && parts.count == 1 && passwordFree && allowsHelpers
-                }
-            }
-        }
-        let missing = required.filter { allowed[$0] != true }
-        return missing.isEmpty ? .configured : .incomplete(missingCommands: missing)
+        guard let expected = try? generatedContent(username: username) else { return .unsupported }
+        let line = normalized(content)
+        if line.isEmpty { return .incomplete(missingCommands: [MountPolicy.executable]) }
+        if line == normalized(expected) { return .configured }
+        if legacyRules(username: username).map(normalized).contains(line) { return .legacy }
+        return .unsupported
+    }
+
+    /// Match the installer's whitespace handling. Keep nonempty lines separate so a
+    /// second rule, comment, or continuation never becomes part of a managed entry.
+    static func normalized(_ text: String) -> String {
+        text.components(separatedBy: "\n").map {
+            $0.split { $0 == " " || $0 == "\t" }.joined(separator: " ")
+                .replacingOccurrences(of: " *([=(),:]) *", with: "$1", options: .regularExpression)
+        }.filter { !$0.isEmpty }.joined(separator: "\n")
     }
 
     /// Recognize explicit sudo diagnostics only. Exit code 1 also describes unrelated filesystem failures.
@@ -92,9 +86,5 @@ enum PermissionConfiguration {
         return ["a password is required", "not in the sudoers file", "not allowed to execute",
                 "not allowed to run sudo", "may not run sudo", "a terminal is required to read the password"]
             .contains { diagnostic.contains($0) }
-    }
-
-    private static func validUsername(_ username: String) -> Bool {
-        username != "ALL" && username.range(of: "^[A-Za-z0-9_][A-Za-z0-9_.-]*$", options: .regularExpression) != nil
     }
 }

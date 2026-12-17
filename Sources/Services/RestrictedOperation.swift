@@ -1,0 +1,165 @@
+import Darwin
+import Foundation
+
+/// Runs in the single-request privileged helper. Only the administrator's snapshot is authoritative.
+enum RestrictedOperation {
+    private static let directoryFlags = O_RDONLY | O_DIRECTORY | O_NOFOLLOW_ANY | O_CLOEXEC
+
+    static func perform(arguments: [String], policy: MountPolicy, execute: @escaping CommandExecuting) -> CommandResult {
+        guard arguments.count == 5, let action = MountAccess.Action(rawValue: arguments[0]),
+              UUID(uuidString: arguments[1])?.uuidString == arguments[1], validDevice(arguments[2]),
+              let format = VolumeFileSystem.allCases.first(where: { $0.displayName == arguments[3] }) else {
+            return denied("受限操作参数无效")
+        }
+        let uuid = arguments[1], device = arguments[2], target = arguments[4]
+        guard policy.uid != 0, policy.targets[uuid]?.utf8.elementsEqual(target.utf8) == true,
+              validPath(policy.home), validPath(target), target.utf8.starts(with: (policy.home + "/").utf8) else {
+            return denied("卷 UUID 或目标挂载点未经管理员批准，请重新配置权限")
+        }
+        guard action == .unmount || format.mountExecutable != nil else {
+            return denied("受限授权不支持使用第三方 NTFS 驱动挂载")
+        }
+
+        // Hold the existing directory across discovery. A fresh walk below must reach this same inode.
+        let original = action == .unmount ? -1 : open(target, directoryFlags)
+        guard action == .unmount || original >= 0 || (action == .check && errno == ENOENT) else {
+            return denied("目标挂载点不存在或包含符号链接")
+        }
+        defer { if original >= 0 { close(original) } }
+        let query = VolumeQuery { executable, args, timeout in
+            guard executable == Constants.diskUtilPath,
+                  args == ["list", "-plist"] || args == ["apfs", "list", "-plist"] ||
+                  (args.count == 3 && args.prefix(2) == ["info", "-plist"] && validDevice(args[2])) else {
+                return denied("磁盘查询参数无效")
+            }
+            return execute(executable, args, timeout)
+        }
+        let timing = VolumeQuery.LoginTiming(now: { ProcessInfo.processInfo.systemUptime },
+            sleep: Thread.sleep(forTimeInterval:), isCancelled: { false }, recheckDevice: device)
+        let inventory = query.identifyLoginVolumes(timing: timing, requirePhysical: true) {
+            LoginInventory(targets: [(uuid, target)])
+        }
+        guard inventory.devicesByUUID[uuid] == [device], inventory.issues.isEmpty,
+              let disk = inventory.candidates.first, disk.device == device, disk.fileSystemType == format.displayName else {
+            return denied("无法确认唯一的外置卷、设备标识和文件系统")
+        }
+        guard action == .check || (action == .mount ? disk.canMount : disk.canUnmount) else {
+            return denied("卷的实际挂载状态已变化")
+        }
+        var fd = action == .unmount ? -1 : open(policy.home, directoryFlags)
+        defer { if fd >= 0 { close(fd) } }
+        guard !conflicts(disk, inventory: inventory, policy: policy, homeFD: fd) else {
+            return denied("实际挂载点或目标挂载点冲突")
+        }
+        if action == .unmount { return unmount(device, execute: execute) }
+        guard let program = format.mountExecutable, access(program, X_OK) == 0 else {
+            return denied("系统挂载程序不可用")
+        }
+        var info = stat()
+        guard fd >= 0, fstat(fd, &info) == 0, safeDirectory(info, uid: policy.uid) else {
+            return denied("无法确认用户主目录的归属及权限")
+        }
+        let homeDevice = info.st_dev
+        let suffix = target.unicodeScalars.dropFirst(policy.home.unicodeScalars.count + 1)
+        let names = suffix.split(separator: "/")
+        for (index, name) in names.enumerated() {
+            let next = openat(fd, String(name), directoryFlags)
+            if next < 0 && errno == ENOENT && action == .check && original < 0 {
+                // Only the unprivileged app can create missing components before the next request.
+                return info.st_mode & S_IWUSR != 0 ? CommandResult(outcome: .exited(0)) : denied("目标目录不可写")
+            }
+            guard next >= 0 else { return denied("无法安全打开目标挂载点") }
+            close(fd)
+            fd = next
+            guard fstat(fd, &info) == 0, info.st_dev == homeDevice,
+                  safeDirectory(info, uid: policy.uid, leaf: index == names.count - 1) else {
+                return denied("目标挂载点路径的归属、权限或文件系统不安全")
+            }
+        }
+        var before = stat()
+        guard fstat(original, &before) == 0, before.st_dev == info.st_dev, before.st_ino == info.st_ino,
+              emptyDirectory(fd) else { return denied("目标挂载点已变化、非空或无法读取") }
+        switch action {
+        case .check: return CommandResult(outcome: .exited(0))
+        case .remountUnmount, .unmount: return unmount(device, execute: execute)
+        case .mount:
+            // The helper execs the system driver directly. "." retains the checked directory even
+            // if its original name or any ancestor is replaced while launching the driver.
+            let cwd = open(".", O_RDONLY | O_DIRECTORY | O_CLOEXEC)
+            guard cwd >= 0 else { return denied("无法保存工作目录") }
+            defer { _ = fchdir(cwd); close(cwd) }
+            guard fchdir(fd) == 0 else { return denied("无法进入目标挂载点") }
+            return execute(program, ["-o", "nofollow,nodev,nosuid", "/dev/" + device, "."], 15)
+        }
+    }
+
+    private static func unmount(_ device: String, execute: CommandExecuting) -> CommandResult {
+        execute(Constants.diskUtilPath, ["unmount", "/dev/" + device], 10)
+    }
+
+    private static func denied(_ reason: String) -> CommandResult {
+        CommandResult(outcome: .exited(1), stderr: Data(reason.utf8))
+    }
+
+    private static func validDevice(_ device: String) -> Bool {
+        device.range(of: #"\Adisk[0-9]+(?:s[0-9]+)*\z"#, options: .regularExpression) != nil
+    }
+
+    private static func validPath(_ path: String) -> Bool {
+        path.utf8.first == 47 && path.utf8.count < MAXPATHLEN &&
+        !path.utf8.contains(where: { $0 == 0 || $0 == 10 || $0 == 13 }) &&
+        path.unicodeScalars.dropFirst().split(separator: "/", omittingEmptySubsequences: false)
+            .map(String.init).allSatisfy { !$0.isEmpty && $0 != "." && $0 != ".." }
+    }
+
+    static func safeDirectory(_ info: stat, uid: uid_t, leaf: Bool = false) -> Bool {
+        // Legacy installs may have left the final empty mount directory owned by root.
+        guard info.st_mode & S_IFMT == S_IFDIR else { return false }
+        if leaf && info.st_uid == 0 { return info.st_mode & 0o7777 == 0o755 }
+        return info.st_uid == uid && info.st_mode & S_IXUSR != 0 && info.st_mode & (S_IWGRP | S_IWOTH) == 0
+    }
+
+    private static func emptyDirectory(_ fd: Int32) -> Bool {
+        let copy = dup(fd)
+        guard copy >= 0 else { return false }
+        guard let dir = fdopendir(copy) else { close(copy); return false }
+        defer { closedir(dir) }
+        while true {
+            errno = 0
+            guard let entry = readdir(dir) else { return errno == 0 }
+            let name = withUnsafeBytes(of: entry.pointee.d_name) {
+                String(cString: $0.bindMemory(to: CChar.self).baseAddress!)
+            }
+            if name != "." && name != ".." { return false }
+        }
+    }
+
+    private static func conflicts(_ disk: DiskInfo, inventory: LoginInventory, policy: MountPolicy,
+                                  homeFD: Int32) -> Bool {
+        // Compare components, including Unicode aliases and the Data volume's firmlink spelling.
+        // These keys can only reject an operation. Approval always requires exact UTF-8 above.
+        let sensitive = homeFD >= 0 && fpathconf(homeFD, _PC_CASE_SENSITIVE) == 1
+        func key(_ path: String) -> [String] {
+            let value = sensitive ? path : path.folding(options: .caseInsensitive, locale: nil)
+            let parts = value.unicodeScalars.split(separator: "/").map(String.init)
+            let data = sensitive ? ["System", "Volumes", "Data"] : ["system", "volumes", "data"]
+            return parts.starts(with: data) ? Array(parts.dropFirst(3)) : parts
+        }
+        let target = key(disk.mountPoint), source = key(disk.currentMount), home = key(policy.home)
+        if disk.isMounted {
+            guard validPath(disk.currentMount), !home.starts(with: source) else { return true }
+            if inventory.mounts.contains(where: { $0.key != disk.device && key($0.value).starts(with: source) }) {
+                return true
+            }
+        }
+        guard homeFD >= 0 else { return false }
+        for path in inventory.mounts.values {
+            guard path.utf8.first == 47 else { return true }
+            let mount = key(path)
+            if mount.starts(with: target) || (mount.count > home.count && target.starts(with: mount)) { return true }
+        }
+        return policy.targets.contains { uuid, path in
+            uuid != disk.uuid && inventory.devicesByUUID[uuid] != nil && key(path) == target
+        }
+    }
+}

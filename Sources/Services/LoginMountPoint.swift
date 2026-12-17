@@ -36,7 +36,8 @@ extension LoginInventory {
     // Call on the freshly checked inventory only after the other per-volume prerequisites pass.
     func prepareTarget(for disk: DiskInfo) throws {
         guard candidates.contains(disk), let configured = configuredPathByUUID[disk.uuid],
-              try MountPoint.normalize(configured, requireExistingLinks: true) == disk.mountPoint else {
+              try MountPoint.normalize(configured, requireExistingLinks: true,
+                  avoidingMount: disk.canUnmount ? disk.currentMount : nil).utf8.elementsEqual(disk.mountPoint.utf8) else {
             throw MountPoint.Invalid(message: "目标挂载点已变化或卷未通过本轮登录检查")
         }
         try LoginMountPoint.checkDirectory(disk.mountPoint, mounts: mounts, create: true)
@@ -81,9 +82,9 @@ enum LoginMountPoint {
         var metadata = stat()
         guard fstat(fd, &metadata) == 0 else { throw unavailable }
         let homeDevice = metadata.st_dev
-        for part in path.dropFirst(home.count).split(separator: "/") {
-            guard part != ".", part != ".." else { throw unavailable }
-            let name = String(part)
+        for component in path.dropFirst(home.count).unicodeScalars.split(separator: "/") {
+            let name = String(component)
+            guard name != ".", name != ".." else { throw unavailable }
             var next = openat(fd, name, flags)
             if next < 0 && errno == ENOENT {
                 guard create else {

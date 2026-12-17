@@ -1,0 +1,236 @@
+import Foundation
+
+private func expect(_ condition: @autoclosure () -> Bool, _ message: String) {
+    guard condition() else {
+        FileHandle.standardError.write(Data("FAIL: \(message)\n".utf8))
+        exit(1)
+    }
+}
+
+private let uuid = "ABCDEF12-1234-1234-1234-123456789ABC"
+private let other = "BBCDEF12-1234-1234-1234-123456789ABC"
+private let device = "disk4s2"
+private let files = FileManager.default
+
+private func plist(_ value: [String: Any]) -> CommandResult {
+    let data = try! PropertyListSerialization.data(fromPropertyList: value, format: .xml, options: 0)
+    return CommandResult(outcome: .exited(0), stdout: data)
+}
+
+private final class Request {
+    let home = files.homeDirectoryForCurrentUser.appendingPathComponent(".simplentfs-restricted-" + UUID().uuidString).path
+    var target: String { home + "/Mounted/\u{301}Café: Data  " }
+    var policy: MountPolicy { MountPolicy(uid: getuid(), home: home, targets: [uuid: target]) }
+    var devices: [String: [String: Any]] = [
+        "disk4": ["DeviceIdentifier": "disk4", "Whole": true, "VirtualOrPhysical": "Physical", "Internal": false],
+        device: ["DeviceIdentifier": device, "ParentWholeDisk": "disk4", "Internal": false,
+                 "VolumeUUID": uuid, "FilesystemType": "exfat"]
+    ]
+    var apfs = plist(["Containers": []])
+    var reads = 0
+    var operations: [[String]] = []
+    var onRead: () -> Void = {}
+    var onMount: () -> Void = {}
+    var result = CommandResult(outcome: .exited(0))
+
+    init() throws {
+        try files.createDirectory(atPath: target, withIntermediateDirectories: true)
+    }
+
+    deinit { try? files.removeItem(atPath: home) }
+
+    func run(_ action: String, _ format: String = "exFAT", policy: MountPolicy? = nil,
+             arguments: [String]? = nil) -> CommandResult {
+        operations = []
+        reads = 0
+        return RestrictedOperation.perform(arguments: arguments ?? [action, uuid, device, format, target],
+                                           policy: policy ?? self.policy, execute: execute)
+    }
+
+    func reject(_ action: String, _ format: String = "exFAT", policy: MountPolicy? = nil, arguments: [String]? = nil) {
+        let result = run(action, format, policy: policy, arguments: arguments)
+        expect(!result.success && !result.stderr.isEmpty && operations.isEmpty,
+               "\(action) \(format) should fail without a mount or unmount command")
+    }
+
+    func execute(_ program: String, _ args: [String], _ timeout: TimeInterval) -> CommandResult {
+        if program == "/usr/sbin/diskutil" && args.first != "unmount" {
+            if args == ["list", "-plist"] { return plist(["AllDisks": devices.keys.sorted()]) }
+            if args == ["apfs", "list", "-plist"] { return apfs }
+            expect(args.count == 3 && args.prefix(2) == ["info", "-plist"], "only structured queries are allowed")
+            if args[2] == device {
+                reads += 1
+                onRead()
+            }
+            return plist(devices[args[2]]!)
+        }
+        operations.append([program] + args)
+        if program.hasPrefix("/sbin/mount_") { onMount() }
+        return result
+    }
+}
+
+@main
+struct RestrictedOperationTests {
+    static func main() throws {
+        try approval()
+        try identity()
+        try directory()
+        try commands()
+    }
+
+    static func approval() throws {
+        let request = try Request()
+        var old = stat()
+        old.st_uid = 0
+        old.st_gid = 20
+        old.st_mode = S_IFDIR | 0o755
+        precondition(RestrictedOperation.safeDirectory(old, uid: getuid(), leaf: true))
+        precondition(!RestrictedOperation.safeDirectory(old, uid: getuid()))
+        old.st_mode = S_IFDIR | 0o775
+        precondition(!RestrictedOperation.safeDirectory(old, uid: getuid(), leaf: true))
+        let valid = ["mount", uuid, device, "exFAT", request.target]
+        for args in [valid + ["-o"], Array(valid.dropLast()), ["format", uuid, device, "exFAT", request.target],
+                     ["mount", uuid.lowercased(), device, "exFAT", request.target],
+                     ["mount", other, device, "exFAT", request.target],
+                     ["mount", uuid, device, "exfat", request.target],
+                     ["mount", uuid, device, "exFAT", request.target.decomposedStringWithCanonicalMapping]] {
+            request.reject("mount", arguments: args)
+            expect(request.reads == 0, "reject malformed or unapproved arguments before discovery")
+        }
+        for name in ["/dev/" + device, "disk4s2\n", "-plist", "disk4s2/../disk0", "disk4s２"] {
+            request.reject("mount", arguments: ["mount", uuid, name, "exFAT", request.target])
+            expect(request.reads == 0, "reject malformed device name")
+        }
+        for path in [request.home, request.home + "2/data", "relative", request.home + "/dir/../x",
+                     request.home + "/\u{301}/../x", request.home + "/./x", request.home + "//x",
+                     request.home + "/x\0y", request.home + "/x\ny"] {
+            let policy = MountPolicy(uid: getuid(), home: request.home, targets: [uuid: path])
+            request.reject("check", policy: policy, arguments: ["check", uuid, device, "exFAT", path])
+            expect(request.reads == 0, "a malformed policy cannot broaden the target")
+        }
+        print("PASS: exact administrator-approved UUID and UTF-8 target, canonical format and device")
+    }
+
+    static func identity() throws {
+        let request = try Request()
+        request.reject("mount", "HFS+")
+        request.reject("mount", arguments: ["mount", uuid, "disk5s1", "exFAT", request.target])
+        for origin in [nil, "Virtual", "unknown"] as [String?] {
+            request.devices["disk4"]!["VirtualOrPhysical"] = origin
+            request.reject("mount")
+        }
+        request.devices["disk4"]!["VirtualOrPhysical"] = "Physical"
+        request.devices["disk4"]!["Internal"] = true
+        request.reject("mount")
+        request.devices[device]!["Internal"] = true
+        request.reject("mount")
+        request.devices["disk4"]!["Internal"] = false
+        request.devices[device]!["Internal"] = false
+        request.devices["disk5"] = ["DeviceIdentifier": "disk5", "VolumeUUID": uuid, "Internal": true]
+        request.reject("mount")
+        request.devices["disk5"] = ["DeviceIdentifier": "disk5", "VolumeUUID": other, "Internal": true]
+        let policy = MountPolicy(uid: getuid(), home: request.home, targets: [uuid: request.target, other: request.target])
+        request.reject("mount", policy: policy)
+        request.devices["disk5"] = nil
+        let check = request.run("check", policy: policy)
+        expect(check.success && request.operations.isEmpty,
+               "offline configurations cannot occupy a target: \(check.message)")
+        request.onRead = { [unowned request] in
+            if request.reads == 2 { request.devices[device]!["VolumeUUID"] = other }
+        }
+        request.reject("mount")
+        expect(request.reads == 2, "recheck the selected device before acting")
+        print("PASS: physical origin, identity conflicts, connected targets and last-moment replacement")
+    }
+
+    static func directory() throws {
+        let request = try Request()
+        request.devices[device]!["MountPoint"] = "/Volumes/Old"
+        request.reject("mount")
+        request.reject("check", policy: MountPolicy(uid: getuid() + 1, home: request.home, targets: [uuid: request.target]))
+        let file = request.target + "/.hidden"
+        try Data().write(to: URL(fileURLWithPath: file))
+        request.reject("check")
+        request.reject("remount-unmount")
+        try files.removeItem(atPath: file)
+        for mount in [request.target, request.target + "/Other", "/System/Volumes/Data" + request.home + "/Mounted",
+                      request.target.decomposedStringWithCanonicalMapping, "/Volumes/Old/Nested"] {
+            request.devices["disk7"] = ["DeviceIdentifier": "disk7", "VolumeUUID": other, "Internal": true,
+                                        "MountPoint": mount]
+            request.reject("remount-unmount")
+        }
+        request.devices["disk7"] = nil
+        try files.removeItem(atPath: request.home + "/Mounted")
+        let check = request.run("check")
+        expect(check.success && check.stdout.isEmpty && check.stderr.isEmpty && request.operations.isEmpty &&
+               !files.fileExists(atPath: request.home + "/Mounted"), "check must not create a missing directory")
+        request.reject("remount-unmount")
+        request.devices[device]!["MountPoint"] = nil
+        request.reject("mount")
+        try files.createSymbolicLink(atPath: request.home + "/Mounted", withDestinationPath: request.home)
+        request.reject("check")
+        request.reject("mount")
+        print("PASS: only empty user-owned directories, no symlinks, occupied paths or privileged creation")
+    }
+
+    static func commands() throws {
+        let request = try Request()
+        request.reject("unmount")
+        request.reject("remount-unmount")
+        request.devices[device]!["MountPoint"] = "/Volumes/Old"
+        let unmount = [["/usr/sbin/diskutil", "unmount", "/dev/" + device]]
+        expect(request.run("remount-unmount").success && request.operations == unmount, "only ordinary unmount")
+        request.devices[device]!["FilesystemType"] = "ntfs"
+        for action in ["check", "remount-unmount", "mount"] { request.reject(action, "NTFS") }
+        try files.removeItem(atPath: request.target)
+        expect(request.run("unmount", "NTFS").success && request.operations == unmount,
+               "ordinary NTFS unmount does not require an empty destination or third-party driver")
+        print("PASS: NTFS preflight preserves the old mount, explicit ordinary unmount remains available")
+
+        let mount = try Request()
+        let cwd = files.currentDirectoryPath
+        mount.onMount = { [unowned mount] in
+            var info = stat(), actual = stat()
+            expect(stat(".", &info) == 0 && stat(mount.target, &actual) == 0 && info.st_ino == actual.st_ino,
+                   "system driver must inherit the checked directory")
+        }
+        for (format, type) in [("exFAT", "exfat"), ("FAT32", "msdos"), ("HFS+", "hfs"), ("APFS", "apfs")] {
+            mount.devices[device]!["FilesystemType"] = type
+            if type == "apfs" {
+                mount.reject("mount", format)
+                mount.devices["disk4s1"] = ["DeviceIdentifier": "disk4s1", "ParentWholeDisk": "disk4", "Content": "Apple_APFS"]
+                mount.devices["disk8"] = ["DeviceIdentifier": "disk8", "Whole": true, "VirtualOrPhysical": "Virtual"]
+                mount.devices[device]!["APFSContainerReference"] = "disk8"
+                mount.apfs = plist(["Containers": [["ContainerReference": "disk8",
+                    "PhysicalStores": [["DeviceIdentifier": "disk4s1"]], "Volumes": [["DeviceIdentifier": device]]]]])
+            }
+            expect(mount.run("mount", format).success && mount.operations == [
+                ["/sbin/mount_" + type, "-o", "nofollow,nodev,nosuid", "/dev/" + device, "."]
+            ] && files.currentDirectoryPath == cwd, "fixed protected executable and options for \(format)")
+        }
+        mount.devices["disk4"]!["VirtualOrPhysical"] = "Virtual"
+        mount.reject("mount", "APFS")
+        print("PASS: fixed system drivers for exFAT, FAT32, HFS+ and physically verified APFS")
+
+        let changed = try Request()
+        changed.onRead = { [unowned changed] in
+            guard changed.reads == 2 else { return }
+            try! files.moveItem(atPath: changed.target, toPath: changed.home + "/old")
+            try! files.createDirectory(atPath: changed.target, withIntermediateDirectories: false)
+        }
+        changed.reject("mount")
+        changed.onRead = {}
+        changed.onMount = { [unowned changed] in
+            try! files.moveItem(atPath: changed.target, toPath: changed.home + "/pinned")
+            try! files.createSymbolicLink(atPath: changed.target, withDestinationPath: changed.home)
+            var current = stat(), pinned = stat()
+            expect(stat(".", &current) == 0 && stat(changed.home + "/pinned", &pinned) == 0 &&
+                   current.st_ino == pinned.st_ino, "a late symlink cannot redirect the driver's working directory")
+        }
+        changed.result = CommandResult(outcome: .exited(7), stderr: Data("driver failed".utf8))
+        expect(changed.run("mount").outcome == .exited(7) && changed.operations.count == 1 &&
+               files.currentDirectoryPath == cwd, "return the driver's failure without retrying")
+        print("PASS: reject a replacement during discovery and pin the checked directory during driver launch")
+    }
+}

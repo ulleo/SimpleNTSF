@@ -4,7 +4,7 @@ import ServiceManagement
 extension PermissionSetup {
     var needsAttention: Bool {
         switch status {
-        case .missing, .incomplete, .unsupported: return true
+        case .missing, .incomplete, .unsupported, .legacy: return true
         case .configured, .unreadable: return false
         }
     }
@@ -14,7 +14,12 @@ struct SettingsView: View {
     @EnvironmentObject private var login: LoginPreferences
     @ObservedObject var permissions: PermissionSetup
     let authorizationFailures: [String: String]
-    @State private var confirmConfiguration = false
+    @EnvironmentObject private var manager: DiskManager
+    @State private var proposal: MountPolicy?
+    @State private var confirmRevocation = false
+    private var busy: Bool {
+        permissions.isConfiguring || manager.isBatchOperating || !manager.operatingUUIDs.isEmpty
+    }
     @State private var settingsError: String?
 
     private var notificationState: String {
@@ -25,11 +30,9 @@ struct SettingsView: View {
 
     private var permissionHint: String {
         switch permissions.status {
-        case .unreadable where !authorizationFailures.isEmpty:
-            return "当前用户无法读取配置文件。请核对命令权限后手动重试。"
-        case .unreadable: return "当前用户无法读取配置文件。若挂载正常，无需重新授权。"
-        case .configured: return "配置内容已核实。实际授权以命令执行结果为准。"
-        case .missing: return "未找到免密配置。挂载和卸载需要对应命令的免密权限。"
+        case .unreadable: return "系统限制读取权限文件，当前授权未确认。可核对并替换旧授权，或单独撤销。"
+        case .configured: return "已核实助手规则。新卷、改路径或删除配置后，请更新授权。"
+        case .missing: return "首次使用前，请核对卷和目标挂载点，再由管理员批准。"
         default: return permissions.status.message
         }
     }
@@ -41,27 +44,22 @@ struct SettingsView: View {
         return "首次开启自动挂载时可能请求通知权限。仅在发生异常时通知。"
     }
 
-    private var ntfsHint: String {
-        var isDirectory: ObjCBool = false
-        let path = Constants.mountNTFSPath
-        let found = FileManager.default.fileExists(atPath: path, isDirectory: &isDirectory)
-            && !isDirectory.boolValue && FileManager.default.isExecutableFile(atPath: path)
-        return found ? "已找到 mount_ntfs。使用前请确认驱动与 macFUSE 可用。" :
-            "未找到可执行的 mount_ntfs。仅挂载 NTFS 卷时需要额外驱动。"
-    }
-
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 22) {
                 group("访问与挂载") {
-                    row("lock.shield.fill", "免密挂载", permissionHint) {
-                        if permissions.isConfiguring {
-                            ProgressView().controlSize(.small)
-                        } else {
-                            Button(permissions.status == .missing ? "配置权限…" : "重新配置…") {
-                                confirmConfiguration = true
+                    row("lock.shield.fill", "受限挂载", permissionHint) {
+                        VStack(alignment: .trailing, spacing: 7) {
+                            Button("核对授权…") {
+                                settingsError = nil
+                                do { proposal = try manager.permissionPolicy() }
+                                catch { settingsError = error.localizedDescription }
                             }
+                            .disabled(manager.isLoading)
+                            Button("撤销授权…", role: .destructive) { confirmRevocation = true }
+                                .buttonStyle(.link)
                         }
+                        .disabled(busy)
                     }
                     if permissions.isConfiguring {
                         feedback("正在等待管理员授权…", color: .secondary)
@@ -76,9 +74,8 @@ struct SettingsView: View {
                         Button("隐私设置 ↗") { openSettings("com.apple.preference.security?Privacy_FilesAndFolders") }
                     }
                     Divider()
-                    row("shippingbox.fill", "NTFS 驱动", ntfsHint) {
-                        Link("安装说明 ↗", destination: URL(string: "https://github.com/ulleo/SimpleNTSF#readme")!)
-                            .help(Constants.mountNTFSPath)
+                    row("shippingbox.fill", "驱动兼容性", "支持系统的 HFS+、APFS、exFAT 和 FAT32 挂载程序。NTFS 可查看和普通卸载，不会以管理员身份运行第三方驱动。") {
+                        EmptyView()
                     }
                 }
 
@@ -111,12 +108,55 @@ struct SettingsView: View {
             .padding(.horizontal, 28)
             .padding(.vertical, 20)
         }
-        .alert("配置免密挂载权限？", isPresented: $confirmConfiguration) {
-            Button("取消", role: .cancel) {}
-            Button("继续授权") { permissions.configure() }
-        } message: {
-            Text("将请求管理员确认，写入或替换 \(Constants.sudoersFilePath)。当前用户将能免密码以管理员身份运行以下命令，授权也适用于其他应用和终端。\n\n" + VolumeFileSystem.requiredPermissionCommands.joined(separator: "\n"))
+        .sheet(isPresented: Binding(get: { proposal != nil }, set: { if !$0 { proposal = nil } })) {
+            if let policy = proposal { approvalSheet(policy) }
         }
+        .alert("撤销 SimpleNTFS 挂载授权？", isPresented: $confirmRevocation) {
+            Button("取消", role: .cancel) {}
+            Button("撤销授权", role: .destructive) { permissions.revoke() }.disabled(busy)
+        } message: {
+            Text("管理员确认后将移除当前用户的专用规则及受限助手。挂载配置和已挂载的卷保持原样。登录项与隐私权限需单独管理。")
+        }
+    }
+
+    private func approvalSheet(_ policy: MountPolicy) -> some View {
+        VStack(alignment: .leading, spacing: 14) {
+            Label("核对挂载授权", systemImage: "lock.shield").font(.title2.bold())
+            Text("管理员确认后，以下清单将替换旧授权，包含离线卷。当前账户下的其他程序也能调用助手，对这些外置卷执行挂载或普通卸载。")
+            ScrollView {
+                VStack(alignment: .leading, spacing: 12) {
+                    ForEach(policy.targets.keys.sorted(), id: \.self) { uuid in
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text(policy.targets[uuid] ?? "").fontWeight(.medium)
+                            Text(uuid).font(.system(.caption, design: .monospaced)).foregroundColor(.secondary)
+                        }
+                        .textSelection(.enabled)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                }
+                .padding(14)
+            }
+            .background(Color.secondary.opacity(0.07), in: RoundedRectangle(cornerRadius: 10))
+            .frame(height: 174)
+            Text("只授权系统挂载程序。新增卷或改路径后须重新批准。删除配置后须更新或撤销授权，旧授权才会失效。")
+                .foregroundColor(.secondary)
+            HStack {
+                Spacer()
+                Button("取消") { proposal = nil }.keyboardShortcut(.cancelAction)
+                Button("请求管理员批准") {
+                    proposal = nil
+                    guard (try? manager.permissionPolicy()) == policy else {
+                        settingsError = "配置已变化，请刷新后重新核对授权。"
+                        return
+                    }
+                    permissions.configure(policy: policy)
+                }
+                .disabled(busy)
+                .buttonStyle(.borderedProminent)
+            }
+        }
+        .padding(24)
+        .frame(width: 520)
     }
 
     private func group<Content: View>(_ title: String, @ViewBuilder content: () -> Content) -> some View {

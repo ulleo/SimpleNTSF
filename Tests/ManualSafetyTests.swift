@@ -1,0 +1,145 @@
+import Foundation
+
+private func waitUntil(_ complete: () -> Bool) {
+    let deadline = Date().addingTimeInterval(6)
+    while !complete() && Date() < deadline {
+        RunLoop.main.run(until: Date().addingTimeInterval(0.005))
+    }
+    precondition(complete(), "manual operation did not finish")
+}
+
+/// Both windows use the same temporary configuration and simulated diskutil, df and sudo.
+private final class Fixture {
+    let uuid = "EEEEEEEE-1234-1234-1234-123456789ABC"
+    let root = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(UUID().uuidString)
+    var config: URL { root.appendingPathComponent("volumes.conf") }
+    var target: URL { root.appendingPathComponent("target") }
+    var current: String? = "/Volumes/Original"
+    var device = "disk90s1"
+    var format = "exfat"
+    var requests = [[String]]()
+    var afterCommand: (() -> Void)?
+    var duringQuery: (() -> Void)?
+
+    init() throws {
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false)
+        try save(target)
+    }
+
+    deinit { try? FileManager.default.removeItem(at: root) }
+
+    func save(_ path: URL) throws {
+        try "\(uuid):\(path.path)\n".write(to: config, atomically: true, encoding: .utf8)
+    }
+
+    func window() -> DiskManager {
+        let manager = DiskManager(configURL: config, executeCommand: { [self] executable, args, _ in
+            if executable == Constants.diskUtilPath {
+                duringQuery?()
+                var info: [String: Any] = ["DeviceIdentifier": device, "VolumeUUID": uuid,
+                                          "Internal": false, "FilesystemType": format]
+                info["MountPoint"] = current
+                let data = try! PropertyListSerialization.data(fromPropertyList: info, format: .xml, options: 0)
+                return CommandResult(outcome: .exited(0), stdout: data)
+            }
+            if executable == "/bin/df" {
+                return CommandResult(outcome: .exited(0), stdout: Data("header\nfake 2 1 1 50%\n".utf8))
+            }
+            precondition(executable == "/usr/bin/sudo")
+            requests.append(args)
+            current = ["unmount", "remount-unmount"].contains(args[4]) ? nil : args.last
+            afterCommand?()
+            return CommandResult(outcome: .exited(0))
+        }, operationVerificationTimeout: 0.01)
+        var loaded = false
+        manager.loadConfig { loaded = true }
+        waitUntil { loaded }
+        precondition(manager.disks.count == 1 && manager.disks[0].isStateConfirmed)
+        return manager
+    }
+
+    func perform(_ operation: VolumeOperation, in manager: DiskManager) -> VolumeOperationResult {
+        var result: VolumeOperationResult?
+        manager.performOperation(uuid: uuid, operation: operation) { result = $0 }
+        waitUntil { result != nil }
+        precondition(manager.operatingUUIDs.isEmpty)
+        return result!
+    }
+}
+
+@main
+struct ManualSafetyTests {
+    static func main() throws {
+        for change in ["delete", "edit", "unreadable"] {
+            let f = try Fixture()
+            let original = f.window()
+            let second = f.window()
+            switch change {
+            case "delete": precondition(second.deleteDisk(uuid: f.uuid))
+            case "edit": precondition(second.updateMountPoint(uuid: f.uuid, newMountPoint: f.target.path + "2").success)
+            default: try Data([0xff]).write(to: f.config)
+            }
+            let result = f.perform(.remount, in: original)
+            precondition(!result.success && result.message.contains("刷新") && f.requests.isEmpty,
+                         "a stale window must not unmount a volume after the configuration changed")
+        }
+        print("PASS: removed, edited and unreadable configurations block stale manual commands")
+
+        for change in ["device", "format", "config", "mounted again"] {
+            let f = try Fixture()
+            let manager = f.window()
+            f.afterCommand = { [unowned f] in
+                switch change {
+                case "device": f.device = "disk91s2"
+                case "format": f.format = "apfs"
+                case "config": try! f.save(f.root.appendingPathComponent("new"))
+                default: f.current = "/Volumes/Reattached"
+                }
+            }
+            let result = f.perform(.remount, in: manager)
+            precondition(!result.success && result.message.contains("卸载成功") &&
+                         f.requests == [["-n", "-k", "--", MountPolicy.executable, "remount-unmount", f.uuid, "disk90s1", "exFAT", f.target.path]],
+                         "do not mount a replacement device or use a changed configuration after unmount")
+        }
+        let switched = try Fixture()
+        switched.current = nil
+        let window = switched.window()
+        switched.afterCommand = { [unowned switched] in switched.device = "disk95s1" }
+        let outcome = switched.perform(.mount, in: window)
+        precondition(outcome.commandSucceeded && !outcome.success && !window.disks[0].isStateConfirmed,
+                     "a different device cannot verify the original command")
+        print("PASS: remount and verification pin device, volume UUID and format")
+
+        for problem in ["nonempty", "home", "redirect", "target", "unsupported"] {
+            let f = try Fixture()
+            if problem == "home" { try f.save(FileManager.default.homeDirectoryForCurrentUser) }
+            if problem == "target" { f.current = f.target.path }
+            if problem == "unsupported" { f.format = "ntfs" }
+            let manager = f.window()
+            if problem == "nonempty" {
+                try FileManager.default.createDirectory(at: f.target, withIntermediateDirectories: false)
+                try Data([1]).write(to: f.target.appendingPathComponent("keep"))
+            }
+            if problem == "redirect" {
+                f.duringQuery = { [unowned f] in
+                    f.duringQuery = nil
+                    try! FileManager.default.createSymbolicLink(at: f.target, withDestinationURL: f.root)
+                }
+            }
+            let result = f.perform(.remount, in: manager)
+            precondition(!result.success && f.requests.isEmpty, "unsafe remount must leave source intact: " + problem)
+        }
+        print("PASS: manual remount protects home, nonempty, changed, occupied and incompatible targets")
+
+        let stale = try Fixture()
+        stale.current = nil
+        let batch = stale.window()
+        stale.current = "/Volumes/Already"
+        var summary: BatchOperationResult?
+        batch.performBatch(operation: .mount) { summary = $0 }
+        waitUntil { summary != nil }
+        precondition(summary?.items.first?.status == .skipped && stale.requests.isEmpty,
+                     "a newly mounted volume is skipped at its turn in a batch")
+        print("PASS: batch rechecks eligibility before issuing a command")
+    }
+}

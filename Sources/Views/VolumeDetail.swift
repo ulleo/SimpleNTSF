@@ -107,12 +107,13 @@ struct VolumeDetail: View {
         .background(disk.stateColor.opacity(0.12), in: Capsule())
     }
 
-    private func actions(remount: Bool) -> some View {
+    @ViewBuilder private func actions(remount: Bool) -> some View {
+        let incompatible = disk.fileSystemType.flatMap(VolumeFileSystem.init(name:)) == .ntfs
         HStack(spacing: 12) {
             if operating {
                 ProgressView().controlSize(.small)
                 Text("处理中…").foregroundColor(.secondary)
-            } else if disk.canMount || remount {
+            } else if (disk.canMount || remount) && !incompatible {
                 Button { onOperation(remount ? .remount : .mount) } label: {
                     Label(remount ? "重新挂载" : "挂载", systemImage: remount ? "arrow.triangle.2.circlepath" : "externaldrive")
                 }
@@ -124,7 +125,7 @@ struct VolumeDetail: View {
                 .buttonStyle(.bordered).controlSize(.large)
             }
             Menu {
-                if remount { Button("卸载") { onOperation(.unmount) } }
+                if remount && !incompatible { Button("卸载") { onOperation(.unmount) } }
                 Button("编辑目标挂载点…", action: onEdit)
                 Divider()
                 Button("移除挂载配置…", role: .destructive, action: onDelete)
@@ -137,6 +138,9 @@ struct VolumeDetail: View {
         }
         .disabled(operating || batch)
         .fixedSize()
+        if incompatible && (disk.canMount || remount) {
+            Text("受限授权不支持挂载 NTFS 卷。").font(.callout).foregroundColor(.secondary)
+        }
     }
 
     private func infoRow<Trailing: View>(_ icon: String, _ label: String, _ value: String, muted: Bool = false,
