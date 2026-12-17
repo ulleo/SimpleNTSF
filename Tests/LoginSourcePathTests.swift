@@ -40,12 +40,30 @@ struct LoginSourcePathTests {
                     let data = try! PropertyListSerialization.data(fromPropertyList: fields, format: .xml, options: 0)
                     return CommandResult(outcome: .exited(0), stdout: data)
                 }
-                precondition(executable == "/usr/bin/sudo" && timeout == 45)
-                precondition(args.count == 9 && args.prefix(4) == ["-n", "-k", "--", MountPolicy.executable] &&
-                             args.suffix(4) == [uuid, "disk20s1", "exFAT", expectedTarget])
+                precondition(executable == "/usr/bin/sudo")
+                let volume = [uuid, "disk20s1", "exFAT", expectedTarget]
+                let mount = [MountPolicy.executable, "mount"] + volume
+                if args == ["-n", "-k", "-ll", "--"] + mount {
+                    precondition(timeout == 15 && commands == ["check"])
+                    commands.append("sudo-list")
+                    afterCheck()
+                    let listing = """
+                        Sudoers entry: /private/etc/sudoers.d/simplentfs
+                            RunAsUsers: root
+                            Options: !noexec, !setenv, !authenticate
+                            Commands:
+                        \t\(MountPolicy.executable)
+                            Matched: \(mount.joined(separator: " "))
+
+                        """
+                    return CommandResult(outcome: .exited(0), stdout: Data(listing.utf8))
+                }
+                precondition(timeout == 45 && args.count >= 9 && args.prefix(4) == ["-n", "-k", "--", MountPolicy.executable])
+                let sourceArg = args[4] == "remount-unmount" ? [source.path] : []
+                precondition(Array(args.dropFirst(5)) == volume + sourceArg)
                 commands.append(args[4])
                 switch args[4] {
-                case "check": afterCheck()
+                case "check": break
                 case "remount-unmount":
                     try! fm.moveItem(at: source, to: root.appendingPathComponent("hidden"))
                     current = nil
@@ -73,7 +91,7 @@ struct LoginSourcePathTests {
         if fm.fileExists(atPath: alternateCase) { dependent.append(alternateCase) }
         for path in dependent {
             let result = try login(path, expectedTarget: target.path)
-            guard result.commands.isEmpty || result.commands == ["check"],
+            guard result.commands.isEmpty || result.commands == ["check", "sudo-list"],
                   result.report.operations.isEmpty, fm.fileExists(atPath: source.path),
                   result.report.issues.count == 1, result.report.issues[0].uuid == uuid,
                   result.report.issues[0].message.contains("依赖") else {
@@ -89,7 +107,7 @@ struct LoginSourcePathTests {
                 try! fm.moveItem(atPath: config.path, toPath: root.path + "/" + destination)
                 try! fm.createSymbolicLink(atPath: config.path, withDestinationPath: destination)
             }
-            guard result.commands == ["check"], result.report.operations.isEmpty,
+            guard result.commands == ["check", "sudo-list"], result.report.operations.isEmpty,
                   result.report.issues.count == 1, result.report.issues[0].uuid == uuid,
                   result.report.issues[0].message.contains("挂载配置文件"),
                   result.report.issues[0].message.contains("依赖"), fm.fileExists(atPath: config.path) else {
@@ -109,7 +127,7 @@ struct LoginSourcePathTests {
             try! fm.moveItem(at: config, to: backing)
             try! fm.createSymbolicLink(at: config, withDestinationURL: backing)
         }
-        precondition(result.commands == ["check", "remount-unmount", "mount"] && result.report.issues.isEmpty &&
+        precondition(result.commands == ["check", "sudo-list", "remount-unmount", "mount"] && result.report.issues.isEmpty &&
                      result.report.operations.count == 1 && result.report.operations[0].operation.success &&
                      result.report.operations[0].actual.currentMount == target.path + suffix &&
                      fm.fileExists(atPath: target.path + suffix),

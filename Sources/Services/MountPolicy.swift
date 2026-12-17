@@ -20,14 +20,40 @@ struct MountPolicy: Codable, Equatable {
 /// The command is fixed. The root-owned helper independently resolves the device and checks
 /// the requested operation against the administrator's snapshot, even for direct CLI callers.
 enum MountAccess {
-    enum Action: String { case check, mount, unmount, remountUnmount = "remount-unmount" }
+    enum Action: String {
+        case check, mount, unmount, remountUnmount = "remount-unmount"
+        var requiresSource: Bool { self == .unmount || self == .remountUnmount }
+    }
+
+    private static func arguments(_ action: Action, disk: DiskInfo) -> [String]? {
+        guard let format = disk.fileSystemType.flatMap(VolumeFileSystem.init(name:)) else { return nil }
+        let args = [MountPolicy.executable, action.rawValue, disk.uuid,
+                    disk.device, format.displayName, disk.mountPoint]
+        return action.requiresSource ? args + [disk.currentMount] : args
+    }
 
     static func request(_ action: Action, disk: DiskInfo, execute: CommandExecuting) -> CommandResult {
-        guard let format = disk.fileSystemType.flatMap(VolumeFileSystem.init(name:)) else {
+        guard let args = arguments(action, disk: disk) else {
             return CommandResult(outcome: .launchFailed("无法确认文件系统"))
         }
-        let args = ["-n", "-k", "--", MountPolicy.executable, action.rawValue, disk.uuid,
-                    disk.device, format.displayName, disk.mountPoint]
-        return execute("/usr/bin/sudo", args, 45)
+        return execute("/usr/bin/sudo", ["-n", "-k", "--"] + args, 45)
+    }
+
+    static let unknownAuthorization = "无法确认后续挂载命令的免密授权"
+
+    // Additional sudoers rules may distinguish 'check' from the eventual 'mount'.
+    // Query the exact mount command without running it or consulting cached credentials.
+    static func canMountAfterUnmount(_ disk: DiskInfo, execute: CommandExecuting) -> Bool {
+        guard let args = arguments(.mount, disk: disk) else { return false }
+        let check = execute("/usr/bin/sudo", ["-n", "-k", "-ll", "--"] + args, 15)
+        guard check.success, check.stderr.isEmpty,
+              let output = String(data: check.stdout, encoding: .utf8) else { return false }
+        let lines = output.components(separatedBy: "\n")
+        guard lines.count == 7, lines[6].isEmpty, lines[0].hasPrefix("Sudoers entry: /"),
+              lines[1] == "    RunAsUsers: root", lines[2].hasPrefix("    Options: "),
+              lines[3] == "    Commands:", lines[4] == "\t" + MountPolicy.executable,
+              lines[5].utf8.elementsEqual(("    Matched: " + args.joined(separator: " ")).utf8) else { return false }
+        let options = lines[2].dropFirst("    Options: ".count).components(separatedBy: ", ")
+        return options.count == 3 && Set(options) == ["!noexec", "!setenv", "!authenticate"]
     }
 }

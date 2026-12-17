@@ -22,8 +22,22 @@ private func plist(_ fields: [String: Any]) -> CommandResult {
     return CommandResult(outcome: .exited(0), stdout: data)
 }
 
-private func helper(_ action: String, _ uuid: String, _ device: String, _ target: String, format: String = "exFAT") -> [String] {
-    ["-n", "-k", "--", MountPolicy.executable, action, uuid, device, format, target]
+private func helper(_ action: String, _ uuid: String, _ device: String, _ target: String, format: String = "exFAT",
+                    source: String? = nil) -> [String] {
+    ["-n", "-k", "--", MountPolicy.executable, action, uuid, device, format, target] + (source.map { [$0] } ?? [])
+}
+
+private func sudoListing(_ command: [String], options: String = "!noexec, !setenv, !authenticate") -> Data {
+    let listing = """
+        Sudoers entry: /private/etc/sudoers.d/simplentfs
+            RunAsUsers: root
+            Options: \(options)
+            Commands:
+        \t\(MountPolicy.executable)
+            Matched: \(command.joined(separator: " "))
+
+        """
+    return Data(listing.utf8)
 }
 
 private final class Login: LoginItem {
@@ -43,6 +57,8 @@ private final class Login: LoginItem {
     var timedOutDevice: String?
     var commands = [[String]]()
     var checks = [[String]]()
+    var mountChecks = [[String]]()
+    var mountCheckReply: CommandResult?
     var executables = ["/sbin/mount_exfat"]
     var onUnmount: ((String) -> CommandResult)?
     var onCheck: (() -> CommandResult)?
@@ -88,7 +104,17 @@ private final class Login: LoginItem {
             onInfo?(args[2], timeout)
             return plist(raw)
         }
-        expect(executable == "/usr/bin/sudo" && timeout == 45 && args.count == 9 &&
+        if args.prefix(3) == ["-n", "-k", "-ll"] {
+            expect(executable == "/usr/bin/sudo" && timeout == 15 && args.count == 10 &&
+                args[3...5] == ["--", MountPolicy.executable, "mount"] &&
+                checks.last?.suffix(4) == args.suffix(4) &&
+                checks.last?.last?.utf8.elementsEqual(args[9].utf8) == true,
+                "after the helper check query sudo for the exact mount command")
+            mountChecks.append(args)
+            return mountCheckReply ?? CommandResult(outcome: .exited(0), stdout: sudoListing(Array(args.dropFirst(4))))
+        }
+        expect(executable == "/usr/bin/sudo" && timeout == 45 && args.count >= 9 &&
+            args.count == (args[4] == "remount-unmount" ? 10 : 9) &&
             args.prefix(4) == ["-n", "-k", "--", MountPolicy.executable], "only the restricted helper may run via sudo")
         let device = args[6], target = args[8]
         expect(details[device]?["VolumeUUID"] as? String == args[5] &&
@@ -101,8 +127,10 @@ private final class Login: LoginItem {
         expect(FileManager.default.fileExists(atPath: target), "prepare the directory before mounting or unmounting")
         commands.append(args)
         if args[4] == "remount-unmount" {
-            expect(checks.last == helper("check", args[5], device, target, format: args[7]),
-                "a remount must check the exact same volume and target before unmounting")
+            expect(checks.last == helper("check", args[5], device, target, format: args[7]) &&
+                mountChecks.last?.suffix(4) == args[5...8] &&
+                (details[device]?["MountPoint"] as? String)?.utf8.elementsEqual(args[9].utf8) == true,
+                "a remount must check the same volume and target and pass its original mount point before unmounting")
             if let onUnmount = onUnmount { return onUnmount(device) }
             details[device]?["MountPoint"] = nil
             return CommandResult(outcome: .exited(0))
@@ -226,6 +254,24 @@ struct LoginMountTests {
             problems[1].message.contains("/Volumes/Elsewhere") && problems[2].message.contains("卷状态未确认"),
             "report each failure step independently with its verified state or explicit uncertainty")
         print("PASS: command timeout, wrong target and unknown state retain individual results before success")
+
+        let running = Login()
+        let destination = running.root.path + "/A"
+        try "\(a):\(destination)".write(to: running.config, atomically: true, encoding: .utf8)
+        running.add(a, "disk20s1")
+        running.onMount = { [unowned running] device, path in
+            running.details[device]?["MountPoint"] = path
+            return CommandResult(outcome: .timedOut, processExited: false)
+        }
+        running.launch()
+        let unfinished = running.reports[0]
+        expect(running.commands == [helper("mount", a, "disk20s1", destination)] &&
+            unfinished.operations.count == 1 && unfinished.operations[0].mountOutcome == .timedOut &&
+            !unfinished.operations[0].operation.processExited && !unfinished.operations[0].actual.isStateConfirmed &&
+            unfinished.issues.count == 1 &&
+            unfinished.issues[0].message.contains("卷状态未确认"),
+            "a matching mount point cannot confirm the final state while the timed-out process is still running")
+        print("PASS: an unfinished mount leaves volume state unconfirmed even when the target is visible")
 
         let unsafe = Login()
         let home = unsafe.root.path
@@ -437,6 +483,7 @@ struct LoginMountTests {
             "removing configuration while querying the queued device must prevent target creation and mounting")
         print("PASS: removing a configuration during preflight cannot leave a stale mount request")
 
+        try requireExactMountAuthorization()
         try preserveMountUnlessAuthorized()
         try requireSilentCheck()
         try recheckAfterAuthorization()
@@ -447,6 +494,34 @@ struct LoginMountTests {
         try reportBothSteps()
         try finishInFlightRemount()
         try avoidStaleMountAfterUnmount()
+    }
+
+    private static func requireExactMountAuthorization() throws {
+        for failure in ["denied", "password required", "malformed", "wrong target"] {
+            let login = try Login.forRemount()
+            let check = ["-n", "-k", "-ll", "--", MountPolicy.executable, "mount", a, "disk20s1", "exFAT", login.remountPath]
+            switch failure {
+            case "denied":
+                login.mountCheckReply = CommandResult(outcome: .exited(1), stderr: Data("sudo: a password is required\n".utf8))
+            case "password required":
+                let listing = sudoListing(Array(check.dropFirst(4)), options: "!noexec, !setenv, authenticate")
+                login.mountCheckReply = CommandResult(outcome: .exited(0), stdout: listing)
+            case "wrong target":
+                let alternate = login.remountPath.decomposedStringWithCanonicalMapping
+                login.mountCheckReply = CommandResult(outcome: .exited(0), stdout: sudoListing(Array(check[4...8]) + [alternate]))
+            default:
+                login.mountCheckReply = CommandResult(outcome: .exited(0), stdout: Data("allowed\n".utf8))
+            }
+            login.launch()
+            let issues = login.reports[0].issues
+            expect(login.checks == [helper("check", a, "disk20s1", login.remountPath)] && login.mountChecks == [check] &&
+                login.commands.isEmpty && login.reports[0].operations.isEmpty &&
+                login.details["disk20s1"]?["MountPoint"] as? String == "/Volumes/Original" &&
+                !FileManager.default.fileExists(atPath: login.remountPath) && issues.count == 1 && issues[0].uuid == a &&
+                ["无法确认后续挂载命令的免密授权", "/Volumes/Original"].allSatisfy(issues[0].message.contains),
+                "a successful helper check cannot authorize an unmount if the exact mount command is unverifiable: \(failure)")
+        }
+        print("PASS: the original mount survives denied or malformed sudo policy for the exact mount command")
     }
 
     private static func preserveMountUnlessAuthorized() throws {
@@ -472,7 +547,7 @@ struct LoginMountTests {
         denied.add(b, "disk20s2")
         denied.onCheck = { CommandResult(outcome: .exited(1), stderr: Data("sudo: a password is required\n".utf8)) }
         denied.launch()
-        expect(denied.checks == [helper("check", a, "disk20s1", path + "/A")] &&
+        expect(denied.checks == [helper("check", a, "disk20s1", path + "/A")] && denied.mountChecks.isEmpty &&
             denied.commands == [helper("mount", b, "disk20s2", path + "/B")] &&
             !FileManager.default.fileExists(atPath: path + "/A") &&
             denied.reports[0].issues.count == 1 &&
@@ -501,7 +576,7 @@ struct LoginMountTests {
         revoked.onUnmount = { _ in CommandResult(outcome: .exited(1), stderr: Data("sudo: a password is required\n".utf8)) }
         revoked.launch()
         let operation = revoked.reports[0].operations.first
-        expect(revoked.commands == [helper("remount-unmount", a, "disk20s1", revoked.remountPath)] &&
+        expect(revoked.commands == [helper("remount-unmount", a, "disk20s1", revoked.remountPath, source: "/Volumes/Original")] &&
             operation?.operation.authorizationDenied == true && operation?.mountOutcome == nil &&
             operation?.actual.currentMount == "/Volumes/Original",
             "revocation after a successful check must stop before the mount without falling back")
@@ -512,8 +587,9 @@ struct LoginMountTests {
         let login = try Login.forRemount()
         login.add(b, "disk20s2", mountedAt: "/Volumes/Other")
         login.launch()
-        expect(login.checks == [helper("check", a, "disk20s1", login.remountPath)] && login.commands == [
-            helper("remount-unmount", a, "disk20s1", login.remountPath),
+        expect(login.checks == [helper("check", a, "disk20s1", login.remountPath)] && login.mountChecks.count == 1 &&
+            login.commands == [
+            helper("remount-unmount", a, "disk20s1", login.remountPath, source: "/Volumes/Original"),
             helper("mount", a, "disk20s1", login.remountPath)
         ], "all three restricted helper requests must match the approved volume and exact target")
         let report = login.reports[0]
@@ -542,7 +618,7 @@ struct LoginMountTests {
         expect(contents == Data([1]) && report.issues.isEmpty && report.operations.map(\.actual.uuid) == [b] &&
             report.operations[0].operation.success && report.operations[0].actual.currentMount == login.remountPath + "/." &&
             login.commands == [
-                helper("remount-unmount", b, "disk20s1", login.remountPath),
+                helper("remount-unmount", b, "disk20s1", login.remountPath, source: "/Volumes/Original"),
                 helper("mount", b, "disk20s1", login.remountPath)
             ], "keep read-only A and its files intact, remount only B and ignore offline C")
 
@@ -740,7 +816,7 @@ struct LoginMountTests {
             login.launch()
             let report = login.reports[0]
             expect(login.commands == [
-                helper("remount-unmount", a, "disk20s1", login.remountPath),
+                helper("remount-unmount", a, "disk20s1", login.remountPath, source: "/Volumes/Original"),
                 helper("mount", b, "disk20s2", login.root.path + "/B")
             ] && report.operations.map(\.operation.success) == [false, true] &&
                 report.operations[0].actual.isMounted == !timeout && report.operations[0].mountOutcome == nil &&
@@ -804,7 +880,7 @@ struct LoginMountTests {
         expect(disabled.wait(timeout: .now() + 5) == .success && login.checks == [
             helper("check", a, "disk20s1", login.remountPath)
         ] && login.commands == [
-            helper("remount-unmount", a, "disk20s1", login.remountPath),
+            helper("remount-unmount", a, "disk20s1", login.remountPath, source: "/Volumes/Original"),
             helper("mount", a, "disk20s1", login.remountPath)
         ], "turning off after the unmount must not interrupt A or allow B to start")
         let first = login.reports[0].operations.first

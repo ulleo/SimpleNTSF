@@ -11,6 +11,7 @@ private struct OperationExecution {
     var commandOutcome: CommandOutcome? = nil
     var authorizationDenied = false
     var skipped = false
+    var processExited = true
 }
 
 // MARK: - Disk Manager
@@ -329,6 +330,10 @@ class DiskManager: ObservableObject {
             self.isVerifyingBatch = true
             self.loadConfig {
                 let verifiedResults = results.map { item -> BatchVolumeResult in
+                    if item.operationResult?.processExited == false,
+                       let index = self.disks.firstIndex(where: { $0.uuid == item.uuid }) {
+                        self.disks[index].markCommandStillRunning()
+                    }
                     guard item.status == .succeeded else { return item }
                     let reason: String
                     if let disk = self.disks.first(where: { $0.uuid == item.uuid }) {
@@ -436,7 +441,9 @@ class DiskManager: ObservableObject {
             } else {
                 outcome = self.executeStep(operation, disk: disk)
             }
-            self.verifyOperationState(disk: disk, operation: operation, commandSucceeded: outcome.success) { verified, verificationFailure in
+            self.verifyOperationState(disk: disk, operation: operation, commandSucceeded: outcome.success) { observed, verificationFailure in
+                var verified = observed
+                if !outcome.processExited { verified.markCommandStillRunning() }
                 if let index = self.disks.firstIndex(where: { $0.uuid == uuid }) {
                     var updated = verified
                     updated.mountPoint = self.disks[index].mountPoint
@@ -445,7 +452,7 @@ class DiskManager: ObservableObject {
                 let result = VolumeOperationResult(operation: operation, commandSucceeded: outcome.success,
                     commandMessage: outcome.message, queryState: verified.queryState, commandOutcome: outcome.commandOutcome,
                     authorizationDenied: outcome.authorizationDenied,
-                    verificationFailure: verificationFailure, skipped: outcome.skipped)
+                    verificationFailure: verificationFailure, skipped: outcome.skipped, processExited: outcome.processExited)
                 self.operationResults[uuid] = result
                 self.configurationRevision += 1
                 self.operatingUUIDs.remove(uuid)
@@ -515,6 +522,9 @@ class DiskManager: ObservableObject {
                   fileSystem == disk.fileSystemType.flatMap(VolumeFileSystem.init(name:)) else {
                 return OperationExecution(success: false, message: "设备或文件系统已变化，请刷新后重试")
             }
+            if remounting && !MountAccess.canMountAfterUnmount(disk, execute: executeCommand) {
+                return OperationExecution(success: false, message: MountAccess.unknownAuthorization)
+            }
             let configured = try currentConfiguration(for: disk, avoidingMount: remounting ? detail.currentMount : nil)
             if operation == .unmount {
                 guard let current = detail.currentMount, LoginMountPoint.equivalent(current, disk.currentMount) else {
@@ -553,7 +563,8 @@ class DiskManager: ObservableObject {
             if denied { self.authorizationFailures[command] = diagnosticMessage }
             else if result.success { self.authorizationFailures.removeValue(forKey: command) }
         }
-        return OperationExecution(success: result.success, message: message, commandOutcome: result.outcome, authorizationDenied: denied)
+        return OperationExecution(success: result.success, message: message, commandOutcome: result.outcome,
+                                  authorizationDenied: denied, processExited: result.processExited)
     }
 
     func addDisk(uuid: String, mountPoint: String) -> (success: Bool, message: String) {

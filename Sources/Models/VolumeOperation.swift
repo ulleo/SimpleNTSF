@@ -33,6 +33,7 @@ struct VolumeOperationResult: Equatable {
     var authorizationDenied = false
     var verificationFailure: String? = nil
     var skipped = false
+    var processExited = true
 
     var success: Bool { commandSucceeded && queryState == .confirmed && verificationFailure == nil }
     var message: String {
