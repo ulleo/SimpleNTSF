@@ -1,4 +1,4 @@
-# Domain Docs
+# 领域文档约定
 
 本项目采用单一上下文：根目录的 [GLOSSARY.md](../../GLOSSARY.md) 定义领域词汇，`docs/adr/` 保存架构决策。
 
