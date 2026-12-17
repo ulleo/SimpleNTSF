@@ -114,8 +114,12 @@ extension LoginRun {
                         }
                         fresh = latest
                     }
-                    do { try fresh.prepareTarget(for: disk) }
-                    catch {
+                    do {
+                        if disk.canUnmount {
+                            try MountPoint.checkConfigurationFile(discovery.configURL.path, avoidingMount: disk.currentMount)
+                        }
+                        try fresh.prepareTarget(for: disk)
+                    } catch {
                         report.issues.append(LoginIssue(uuid: uuid, message: error.localizedDescription + "；" + disk.loginStatus))
                         return
                     }

@@ -14,9 +14,11 @@ enum MountPoint {
     private struct SourceMount {
         let path: String
         let root: stat?
+        let dependent: String
 
-        init(_ mount: String) throws {
+        init(_ mount: String, dependent: String) throws {
             guard mount.hasPrefix("/") else { throw Invalid(message: "无法确认待卸载卷的实际挂载点") }
+            self.dependent = dependent
             path = try resolvedPath(mount)
             var info = stat()
             root = stat(path, &info) == 0 ? info : nil
@@ -46,7 +48,7 @@ enum MountPoint {
             result.appendPathComponent(part)
             // A later symlink or ".." may leave the volume, but this step still needs it to be mounted.
             if let mount = avoidingMount, mount.matches(result.path) {
-                throw Invalid(message: "目标挂载点的路径依赖待卸载的卷，请改用独立路径：" + mount.path)
+                throw Invalid(message: mount.dependent + "的路径依赖待卸载的卷，请改用独立路径：" + mount.path)
             }
             if let destination = try? FileManager.default.destinationOfSymbolicLink(atPath: result.path) {
                 if requireExistingLinks && !FileManager.default.fileExists(atPath: result.path) {
@@ -58,6 +60,11 @@ enum MountPoint {
             }
         }
         return result.path
+    }
+
+    // A remount must be able to reread the configuration after the original mount disappears.
+    static func checkConfigurationFile(_ path: String, avoidingMount mount: String) throws {
+        _ = try resolve(path, depth: 0, avoidingMount: SourceMount(mount, dependent: "挂载配置文件"))
     }
 
     private static func validateConfigurationPath(_ path: String) throws {
@@ -72,7 +79,7 @@ enum MountPoint {
         let expanded = (path as NSString).expandingTildeInPath
         guard expanded.hasPrefix("/") else { throw Invalid(message: "挂载点必须为绝对路径或 ~/ 开头的路径") }
         let resolved = try resolve(expanded, depth: 0, requireExistingLinks: requireExistingLinks,
-                                   avoidingMount: try avoidingMount.map(SourceMount.init))
+                                   avoidingMount: avoidingMount.map { try SourceMount($0, dependent: "目标挂载点") })
         try validateConfigurationPath(resolved)
         for prefix in Constants.forbiddenMountPrefixes {
             if contains(resolved, in: try resolvedPath(prefix)) {

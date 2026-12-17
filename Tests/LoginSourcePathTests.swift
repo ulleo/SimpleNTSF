@@ -25,7 +25,8 @@ struct LoginSourcePathTests {
         let task = LoginTask(directory: root, item: SimulatedItem(), session: { session })
         precondition(task.setEnabled(true).isOn)
 
-        func login(_ path: String, expectedTarget: String) throws -> (commands: [String], report: LoginMountReport) {
+        func login(_ path: String, expectedTarget: String,
+                   afterCheck: @escaping () -> Void = {}) throws -> (commands: [String], report: LoginMountReport) {
             session = UUID().uuidString
             try "\(uuid):\(path)\n".write(to: config, atomically: true, encoding: .utf8)
             var current: String? = source.path
@@ -44,7 +45,7 @@ struct LoginSourcePathTests {
                              args.suffix(4) == [uuid, "disk20s1", "exFAT", expectedTarget])
                 commands.append(args[4])
                 switch args[4] {
-                case "check": break
+                case "check": afterCheck()
                 case "remount-unmount":
                     try! fm.moveItem(at: source, to: root.appendingPathComponent("hidden"))
                     current = nil
@@ -83,10 +84,31 @@ struct LoginSourcePathTests {
         }
         print("PASS: paths crossing the source volume prevent remounting")
 
+        for destination in ["Source/saved.conf", "Source/../saved.conf"] {
+            let result = try login("~/\(root.lastPathComponent)/Target", expectedTarget: target.path) {
+                try! fm.moveItem(atPath: config.path, toPath: root.path + "/" + destination)
+                try! fm.createSymbolicLink(atPath: config.path, withDestinationPath: destination)
+            }
+            guard result.commands == ["check"], result.report.operations.isEmpty,
+                  result.report.issues.count == 1, result.report.issues[0].uuid == uuid,
+                  result.report.issues[0].message.contains("挂载配置文件"),
+                  result.report.issues[0].message.contains("依赖"), fm.fileExists(atPath: config.path) else {
+                print("FAIL: preserve the source when the configuration link crosses it", destination,
+                      result.commands, result.report.issues.map(\.message))
+                exit(1)
+            }
+            try fm.removeItem(at: config)
+        }
+        print("PASS: recheck the configuration file path after login authorization")
+
         let stable = root.appendingPathComponent("Source-stable")
         try fm.createSymbolicLink(atPath: stable.path, withDestinationPath: "Target")
         let suffix = "/nested/\u{0301}child"
-        let result = try login(stable.path + suffix, expectedTarget: target.path + suffix)
+        let result = try login(stable.path + suffix, expectedTarget: target.path + suffix) {
+            let backing = root.appendingPathComponent("Source-stable.conf")
+            try! fm.moveItem(at: config, to: backing)
+            try! fm.createSymbolicLink(at: config, withDestinationURL: backing)
+        }
         precondition(result.commands == ["check", "remount-unmount", "mount"] && result.report.issues.isEmpty &&
                      result.report.operations.count == 1 && result.report.operations[0].operation.success &&
                      result.report.operations[0].actual.currentMount == target.path + suffix &&
