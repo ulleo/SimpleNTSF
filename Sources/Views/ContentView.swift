@@ -106,13 +106,7 @@ struct ContentView: View {
     private var sidebar: some View {
         VStack(spacing: 0) {
             HStack(spacing: 10) {
-                Image(systemName: "square.3.stack.3d")
-                    .font(.system(size: 21, weight: .semibold))
-                    .foregroundColor(.white)
-                    .frame(width: 36, height: 36)
-                    .background(LinearGradient(colors: [.cyan, .blue, .indigo], startPoint: .topLeading, endPoint: .bottomTrailing))
-                    .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
-                    .shadow(color: .blue.opacity(0.18), radius: 4, y: 2)
+                UMTIcon()
                 Text("umt").font(.system(size: 19, weight: .bold))
                 Spacer()
             }
