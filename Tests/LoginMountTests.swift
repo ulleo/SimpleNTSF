@@ -497,11 +497,15 @@ struct LoginMountTests {
     }
 
     private static func requireExactMountAuthorization() throws {
-        for failure in ["denied", "password required", "malformed", "wrong target"] {
+        for failure in ["denied", "listing needs password", "password required", "malformed", "wrong target"] {
             let login = try Login.forRemount()
             let check = ["-n", "-k", "-ll", "--", MountPolicy.executable, "mount", a, "disk20s1", "exFAT", login.remountPath]
             switch failure {
             case "denied":
+                let command = check.dropFirst(4).joined(separator: " ")
+                let denial = "Sorry, user alice is not allowed to execute '\(command)' as root on test."
+                login.mountCheckReply = CommandResult(outcome: .exited(1), stderr: Data(denial.utf8))
+            case "listing needs password":
                 login.mountCheckReply = CommandResult(outcome: .exited(1), stderr: Data("sudo: a password is required\n".utf8))
             case "password required":
                 let listing = sudoListing(Array(check.dropFirst(4)), options: "!noexec, !setenv, authenticate")
@@ -514,11 +518,13 @@ struct LoginMountTests {
             }
             login.launch()
             let issues = login.reports[0].issues
+            let reason = ["denied", "password required"].contains(failure) ?
+                "后续挂载命令未获免密授权" : "无法确认后续挂载命令的免密授权"
             expect(login.checks == [helper("check", a, "disk20s1", login.remountPath)] && login.mountChecks == [check] &&
                 login.commands.isEmpty && login.reports[0].operations.isEmpty &&
                 login.details["disk20s1"]?["MountPoint"] as? String == "/Volumes/Original" &&
                 !FileManager.default.fileExists(atPath: login.remountPath) && issues.count == 1 && issues[0].uuid == a &&
-                ["无法确认后续挂载命令的免密授权", "/Volumes/Original"].allSatisfy(issues[0].message.contains),
+                [reason, "/Volumes/Original"].allSatisfy(issues[0].message.contains),
                 "a successful helper check cannot authorize an unmount if the exact mount command is unverifiable: \(failure)")
         }
         print("PASS: the original mount survives denied or malformed sudo policy for the exact mount command")

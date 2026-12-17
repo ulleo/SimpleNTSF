@@ -147,6 +147,31 @@ struct OperationCommandTests {
                !stillRunning.disk.isStateConfirmed && !stillRunning.disk.canMount && !stillRunning.disk.canUnmount,
                "a snapshot cannot authorize a retry while the timed-out mount may still be running")
         print("PASS: launch, nonzero, sudo diagnostics and timeout failures preserve causes and verified state")
+        let pending = DiskManager(configURL: config, queryDisk: { disk in
+            var result = disk
+            result.device = "disk99s1"
+            result.fileSystemType = "exFAT"
+            return result
+        }, executeCommand: { executable, arguments, _ in
+            if executable == Constants.diskUtilPath {
+                return CommandResult(outcome: .exited(0), stdout: metadata(arguments: arguments, uuid: uuid, fileSystem: "exFAT"))
+            }
+            return CommandResult(outcome: .timedOut, processExited: false)
+        })
+        pending.loadConfig()
+        waitUntil("pending operation fixture must load") { pending.disks.first?.canMount == true }
+        pending.performOperation(uuid: uuid, operation: .mount)
+        var refreshed = false
+        pending.loadConfig { refreshed = true }
+        waitUntil("refresh queued during the mount must complete") { refreshed }
+        expect(pending.operationResults[uuid]?.processExited == false && !pending.disks[0].isStateConfirmed &&
+               !pending.disks[0].canMount && !pending.disks[0].canUnmount,
+               "a refresh queued before timeout must not authorize a retry")
+        refreshed = false
+        pending.loadConfig { refreshed = true }
+        waitUntil("a new refresh after timeout must complete") { refreshed }
+        expect(pending.disks[0].canMount, "a later refresh can confirm the volume is still unmounted")
+        print("PASS: only a new refresh after timeout can confirm the volume state")
         let unmounted = exercise(config: config, uuid: uuid, target: target, operation: .unmount,
             commandResults: [CommandResult(outcome: .exited(0))], mountedAfter: false)
         expect(unmounted.calls == request("unmount") && unmounted.deadlines == [45], "selected volume must use volume-scoped unmount without force")

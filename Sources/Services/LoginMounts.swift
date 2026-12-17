@@ -106,8 +106,8 @@ extension LoginRun {
                             return
                         }
                         guard !isCancelled() else { return }
-                        guard MountAccess.canMountAfterUnmount(disk, execute: execute) else {
-                            report.issues.append(LoginIssue(uuid: uuid, message: MountAccess.unknownAuthorization + "；" + disk.loginStatus))
+                        if let issue = MountAccess.mountAuthorizationIssue(disk, execute: execute) {
+                            report.issues.append(LoginIssue(uuid: uuid, message: issue.rawValue + "；" + disk.loginStatus))
                             return
                         }
                         // The helper approves exact UTF-8 paths, including the spelling of Unicode names.

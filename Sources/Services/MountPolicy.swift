@@ -39,21 +39,34 @@ enum MountAccess {
         return execute("/usr/bin/sudo", ["-n", "-k", "--"] + args, 45)
     }
 
-    static let unknownAuthorization = "无法确认后续挂载命令的免密授权"
+    enum AuthorizationIssue: String {
+        case denied = "后续挂载命令未获免密授权"
+        case unknown = "无法确认后续挂载命令的免密授权"
+    }
 
     // Additional sudoers rules may distinguish 'check' from the eventual 'mount'.
     // Query the exact mount command without running it or consulting cached credentials.
-    static func canMountAfterUnmount(_ disk: DiskInfo, execute: CommandExecuting) -> Bool {
-        guard let args = arguments(.mount, disk: disk) else { return false }
+    static func mountAuthorizationIssue(_ disk: DiskInfo, execute: CommandExecuting) -> AuthorizationIssue? {
+        guard let args = arguments(.mount, disk: disk) else { return .unknown }
         let check = execute("/usr/bin/sudo", ["-n", "-k", "-ll", "--"] + args, 15)
+        let command = args.joined(separator: " ")
+        guard check.processExited, check.outputComplete else { return .unknown }
+        // A password prompt for listing alone doesn't tell us whether mounting is permitted.
+        if check.outcome == .exited(1), check.stdout.isEmpty,
+           let error = String(data: check.stderr, encoding: .utf8),
+           error.contains(" is not allowed to execute '\(command)' as root ") {
+            return .denied
+        }
         guard check.success, check.stderr.isEmpty,
-              let output = String(data: check.stdout, encoding: .utf8) else { return false }
+              let output = String(data: check.stdout, encoding: .utf8) else { return .unknown }
         let lines = output.components(separatedBy: "\n")
         guard lines.count == 7, lines[6].isEmpty, lines[0].hasPrefix("Sudoers entry: /"),
               lines[1] == "    RunAsUsers: root", lines[2].hasPrefix("    Options: "),
               lines[3] == "    Commands:", lines[4] == "\t" + MountPolicy.executable,
-              lines[5].utf8.elementsEqual(("    Matched: " + args.joined(separator: " ")).utf8) else { return false }
+              lines[5].utf8.elementsEqual(("    Matched: " + command).utf8) else { return .unknown }
         let options = lines[2].dropFirst("    Options: ".count).components(separatedBy: ", ")
-        return options.count == 3 && Set(options) == ["!noexec", "!setenv", "!authenticate"]
+        if options.contains("authenticate") || options.contains("noexec") { return .denied }
+        guard options.count == 3, Set(options) == ["!noexec", "!setenv", "!authenticate"] else { return .unknown }
+        return nil
     }
 }

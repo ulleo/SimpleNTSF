@@ -23,6 +23,7 @@ class DiskManager: ObservableObject {
     // Main-thread revision: a successful configuration write invalidates in-flight queries.
     private var configurationRevision = 0
     private var refreshDeferred = false
+    private var unconfirmedExitsDuringRefresh: Set<String> = []
     private var isVerifyingBatch = false
     @Published private(set) var isBatchOperating = false
     @Published private(set) var batchResult: BatchOperationResult?
@@ -190,7 +191,9 @@ class DiskManager: ObservableObject {
             return
         }
         if let disks = disks {
-            self.disks = disks.map { disk in
+            self.disks = disks.map { queried in
+                var disk = queried
+                if unconfirmedExitsDuringRefresh.contains(disk.uuid) { disk.markCommandStillRunning() }
                 guard !disk.isStateConfirmed,
                       var previous = self.disks.first(where: { $0.uuid == disk.uuid && $0.hasConfirmedInformation }) else { return disk }
                 previous.mountPoint = disk.mountPoint
@@ -199,6 +202,7 @@ class DiskManager: ObservableObject {
                 return previous
             }
         }
+        unconfirmedExitsDuringRefresh.removeAll()
         refreshError = error
         isLoading = false
         let completions = refreshCompletions
@@ -443,7 +447,11 @@ class DiskManager: ObservableObject {
             }
             self.verifyOperationState(disk: disk, operation: operation, commandSucceeded: outcome.success) { observed, verificationFailure in
                 var verified = observed
-                if !outcome.processExited { verified.markCommandStillRunning() }
+                if !outcome.processExited {
+                    verified.markCommandStillRunning()
+                    // A refresh requested before the timeout cannot serve as a later recheck.
+                    if self.isLoading { self.unconfirmedExitsDuringRefresh.insert(uuid) }
+                }
                 if let index = self.disks.firstIndex(where: { $0.uuid == uuid }) {
                     var updated = verified
                     updated.mountPoint = self.disks[index].mountPoint
@@ -522,8 +530,8 @@ class DiskManager: ObservableObject {
                   fileSystem == disk.fileSystemType.flatMap(VolumeFileSystem.init(name:)) else {
                 return OperationExecution(success: false, message: "设备或文件系统已变化，请刷新后重试")
             }
-            if remounting && !MountAccess.canMountAfterUnmount(disk, execute: executeCommand) {
-                return OperationExecution(success: false, message: MountAccess.unknownAuthorization)
+            if remounting, let issue = MountAccess.mountAuthorizationIssue(disk, execute: executeCommand) {
+                return OperationExecution(success: false, message: issue.rawValue, authorizationDenied: issue == .denied)
             }
             let configured = try currentConfiguration(for: disk, avoidingMount: remounting ? detail.currentMount : nil)
             if operation == .unmount {

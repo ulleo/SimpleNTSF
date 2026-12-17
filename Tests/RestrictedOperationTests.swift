@@ -212,6 +212,7 @@ struct RestrictedOperationTests {
         // Use a synthetic principal so the fixture never grants another local user write access.
         let principal = "user:\(UUID().uuidString):::allow:"
         let deny = "\ngroup::everyone::deny:delete"
+        let missing = request.target + "/New"
         for path in [request.home, request.home + "/Mounted", request.target] {
             func setACL(_ entries: String) {
                 let acl = acl_from_text("!#acl 1" + entries)!
@@ -225,8 +226,11 @@ struct RestrictedOperationTests {
             for permission in ["write", "delete_child", "writesecurity"] {
                 setACL(deny + "\n" + principal + permission)
                 let mounted = request.run("mount")
+                let rejected = (try? LoginMountPoint.checkDirectory(missing + "/Target", mounts: [:], create: true)) == nil
                 setACL("")
                 expect(!mounted.success && request.operations.isEmpty, "reject \(permission) ACL at \(path) before mounting")
+                expect(rejected && !files.fileExists(atPath: missing),
+                       "reject \(permission) ACL at \(path) before creating any missing directory")
             }
         }
         print("PASS: directory ACLs checked from the user's home through the target mount point")
