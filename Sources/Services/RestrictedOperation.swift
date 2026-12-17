@@ -124,7 +124,7 @@ enum RestrictedOperation {
         return info.st_uid == uid && info.st_mode & S_IXUSR != 0 && info.st_mode & (S_IWGRP | S_IWOTH) == 0
     }
 
-    private static func safeACL(_ fd: Int32) -> Bool {
+    static func safeACL(_ fd: Int32) -> Bool {
         // Darwin reports ENOENT for an open directory with no extended ACL.
         guard let acl = acl_get_fd_np(fd, ACL_TYPE_EXTENDED) else { return errno == ENOENT }
         defer { acl_free(UnsafeMutableRawPointer(acl)) }

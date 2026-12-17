@@ -85,6 +85,7 @@ enum LoginMountPoint {
         for component in path.dropFirst(home.count).unicodeScalars.split(separator: "/") {
             let name = String(component)
             guard name != ".", name != ".." else { throw unavailable }
+            guard !create || RestrictedOperation.safeACL(fd) else { throw unavailable }
             var next = openat(fd, name, flags)
             if next < 0 && errno == ENOENT {
                 guard create else {
