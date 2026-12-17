@@ -372,7 +372,11 @@ struct VolumeQuery {
                 // Partitions often omit VirtualOrPhysical. The whole disk must positively
                 // identify a physical device, including for each APFS physical store.
                 let parent = raw["ParentWholeDisk"] as? String ?? id
-                guard let disk = inventory.details[parent], disk["VirtualOrPhysical"] as? String == "Physical",
+                guard parent.range(of: #"\Adisk[0-9]+\z"#, options: .regularExpression) != nil,
+                      id == parent || id.hasPrefix(parent + "s"),
+                      let disk = inventory.details[parent], disk["WholeDisk"] as? Bool == true,
+                      disk["VirtualOrPhysical"] as? String == "Physical",
+                      disk["ParentWholeDisk"] == nil || disk["ParentWholeDisk"] as? String == parent,
                       raw["VirtualOrPhysical"] == nil || raw["VirtualOrPhysical"] as? String == "Physical",
                       !inventory.issues.contains(where: { $0.device == parent || $0.device == id }),
                       let internalDisk = disk["Internal"] as? Bool,

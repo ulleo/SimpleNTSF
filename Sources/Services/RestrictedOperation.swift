@@ -56,7 +56,7 @@ enum RestrictedOperation {
             return denied("系统挂载程序不可用")
         }
         var info = stat()
-        guard fd >= 0, fstat(fd, &info) == 0, safeDirectory(info, uid: policy.uid) else {
+        guard fd >= 0, fstat(fd, &info) == 0, safeDirectory(info, uid: policy.uid), safeACL(fd) else {
             return denied("无法确认用户主目录的归属及权限")
         }
         let homeDevice = info.st_dev
@@ -72,7 +72,7 @@ enum RestrictedOperation {
             close(fd)
             fd = next
             guard fstat(fd, &info) == 0, info.st_dev == homeDevice,
-                  safeDirectory(info, uid: policy.uid, leaf: index == names.count - 1) else {
+                  safeDirectory(info, uid: policy.uid, leaf: index == names.count - 1), safeACL(fd) else {
                 return denied("目标挂载点路径的归属、权限或文件系统不安全")
             }
         }
@@ -117,6 +117,29 @@ enum RestrictedOperation {
         guard info.st_mode & S_IFMT == S_IFDIR else { return false }
         if leaf && info.st_uid == 0 { return info.st_mode & 0o7777 == 0o755 }
         return info.st_uid == uid && info.st_mode & S_IXUSR != 0 && info.st_mode & (S_IWGRP | S_IWOTH) == 0
+    }
+
+    private static func safeACL(_ fd: Int32) -> Bool {
+        // Darwin reports ENOENT for an open directory with no extended ACL.
+        guard let acl = acl_get_fd_np(fd, ACL_TYPE_EXTENDED) else { return errno == ENOENT }
+        defer { acl_free(UnsafeMutableRawPointer(acl)) }
+        guard acl_valid(acl) == 0 else { return false }
+        let readOnly = acl_permset_mask_t(ACL_LIST_DIRECTORY.rawValue | ACL_SEARCH.rawValue |
+            ACL_READ_ATTRIBUTES.rawValue | ACL_READ_EXTATTRIBUTES.rawValue | ACL_READ_SECURITY.rawValue |
+            ACL_SYNCHRONIZE.rawValue)
+        var entry: acl_entry_t?
+        var index = ACL_FIRST_ENTRY.rawValue
+        while acl_get_entry(acl, index, &entry) == 0 {
+            index = ACL_NEXT_ENTRY.rawValue
+            var tag = ACL_UNDEFINED_TAG
+            guard acl_get_tag_type(entry, &tag) == 0 else { return false }
+            if tag == ACL_EXTENDED_DENY { continue }
+            var permissions: acl_permset_mask_t = 0
+            guard tag == ACL_EXTENDED_ALLOW, acl_get_permset_mask_np(entry, &permissions) == 0,
+                  permissions & ~readOnly == 0 else { return false }
+        }
+        // Darwin uses EINVAL to signal the end of a validated ACL.
+        return errno == EINVAL
     }
 
     private static func emptyDirectory(_ fd: Int32) -> Bool {

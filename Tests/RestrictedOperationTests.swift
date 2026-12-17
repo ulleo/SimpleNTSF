@@ -22,7 +22,7 @@ private final class Request {
     var target: String { home + "/Mounted/\u{301}Café: Data  " }
     var policy: MountPolicy { MountPolicy(uid: getuid(), home: home, targets: [uuid: target]) }
     var devices: [String: [String: Any]] = [
-        "disk4": ["DeviceIdentifier": "disk4", "Whole": true, "VirtualOrPhysical": "Physical", "Internal": false],
+        "disk4": ["DeviceIdentifier": "disk4", "WholeDisk": true, "VirtualOrPhysical": "Physical", "Internal": false],
         device: ["DeviceIdentifier": device, "ParentWholeDisk": "disk4", "Internal": false,
                  "VolumeUUID": uuid, "FilesystemType": "exfat"]
     ]
@@ -76,6 +76,7 @@ struct RestrictedOperationTests {
         try approval()
         try identity()
         try directory()
+        try directoryACLs()
         try commands()
     }
 
@@ -121,8 +122,24 @@ struct RestrictedOperationTests {
             request.reject("mount")
         }
         request.devices["disk4"]!["VirtualOrPhysical"] = "Physical"
+        for whole in [nil, false] as [Bool?] {
+            request.devices["disk4"]!["WholeDisk"] = whole
+            request.reject("mount")
+        }
+        request.devices["disk4"]!["WholeDisk"] = true
+        request.devices["disk5"] = ["DeviceIdentifier": "disk5", "WholeDisk": true,
+                                     "VirtualOrPhysical": "Physical", "Internal": false]
+        request.devices[device]!["ParentWholeDisk"] = "disk5"
+        request.reject("mount")
+        request.devices[device]!["ParentWholeDisk"] = "disk4"
         request.devices["disk4"]!["Internal"] = true
         request.reject("mount")
+        request.devices[device]!["ParentWholeDisk"] = nil
+        request.devices[device]!["VirtualOrPhysical"] = "Physical"
+        request.devices[device]!["WholeDisk"] = false
+        request.reject("mount")
+        request.devices[device]!["ParentWholeDisk"] = "disk4"
+        request.devices[device]!["VirtualOrPhysical"] = nil
         request.devices[device]!["Internal"] = true
         request.reject("mount")
         request.devices["disk4"]!["Internal"] = false
@@ -172,6 +189,31 @@ struct RestrictedOperationTests {
         request.reject("check")
         request.reject("mount")
         print("PASS: only empty user-owned directories, no symlinks, occupied paths or privileged creation")
+    }
+
+    static func directoryACLs() throws {
+        let request = try Request()
+        // Use a synthetic principal so the fixture never grants another local user write access.
+        let principal = "user:\(UUID().uuidString):::allow:"
+        let deny = "\ngroup::everyone::deny:delete"
+        for path in [request.home, request.home + "/Mounted", request.target] {
+            func setACL(_ entries: String) {
+                let acl = acl_from_text("!#acl 1" + entries)!
+                defer { acl_free(UnsafeMutableRawPointer(acl)) }
+                expect(acl_set_file(path, ACL_TYPE_EXTENDED, acl) == 0, "install test directory ACL")
+            }
+            setACL(deny)
+            expect(request.run("check").success, "default deny-delete ACL must be allowed at \(path)")
+            setACL(deny + "\n" + principal + "read")
+            expect(request.run("check").success, "read-only grant must be allowed at \(path)")
+            for permission in ["write", "delete_child", "writesecurity"] {
+                setACL(deny + "\n" + principal + permission)
+                let mounted = request.run("mount")
+                setACL("")
+                expect(!mounted.success && request.operations.isEmpty, "reject \(permission) ACL at \(path) before mounting")
+            }
+        }
+        print("PASS: directory ACLs checked from the user's home through the target mount point")
     }
 
     static func commands() throws {

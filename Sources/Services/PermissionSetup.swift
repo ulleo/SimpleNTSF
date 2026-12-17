@@ -27,16 +27,18 @@ final class PermissionSetup: ObservableObject {
     @Published private(set) var isConfiguring = false
     @Published private(set) var status: PermissionConfiguration.Status = .missing
     @Published private(set) var result: Result?
+    private let helperSHA256: String
     private let username: String
     private let helper: URL
     private let execute: CommandExecuting
     private let readStatus: () -> PermissionConfiguration.Status
     static let administratorTimeout: TimeInterval = 300
 
-    init(username: String = NSUserName(),
+    init(helperSHA256: String, username: String = NSUserName(),
          helper: URL = Bundle.main.bundleURL.appendingPathComponent("Contents/Helpers/SimpleNTFSHelper"),
          execute: @escaping CommandExecuting = { CommandRunner().run(executable: $0, arguments: $1, timeout: $2) },
          readStatus: (() -> PermissionConfiguration.Status)? = nil) {
+        self.helperSHA256 = helperSHA256
         self.username = username
         self.helper = helper
         self.execute = execute
@@ -65,7 +67,8 @@ final class PermissionSetup: ObservableObject {
         DispatchQueue.global(qos: .userInitiated).async {
             let outcome: (PermissionConfiguration.Status, Result)
             do {
-                let shell = try PermissionScript.make(username: self.username, helper: self.helper, policy: policy)
+                let shell = try PermissionScript.make(username: self.username, helper: self.helper,
+                                                      expectedSHA256: self.helperSHA256, policy: policy)
                 let command = self.execute("/usr/bin/osascript", ["-e", Self.authorizationScript, shell], Self.administratorTimeout)
                 outcome = self.verify(command, revoking: policy == nil)
             } catch {
@@ -117,15 +120,18 @@ final class PermissionSetup: ObservableObject {
 private enum PermissionScript {
     static let revoked = "SIMPLENTFS_REVOKED"
 
-    static func make(username: String, helper: URL, policy: MountPolicy?) throws -> String {
+    static func make(username: String, helper: URL, expectedSHA256: String, policy: MountPolicy?) throws -> String {
         let entry = try PermissionConfiguration.generatedContent(username: username)
         let current = quote(PermissionConfiguration.normalized(entry))
         let legacy = PermissionConfiguration.legacyRules(username: username)
             .map { quote(PermissionConfiguration.normalized($0)) }.joined(separator: "|")
-        let createParent = policy == nil ? "" : """
+        let prepareParent = policy == nil ? """
+        # A legacy grant can exist on a Mac that has never had any privileged helper.
+        if [ "$parent" = "$tools" ] && [ ! -L "$parent" ] && [ ! -e "$parent" ]; then continue; fi
+        """ : """
         if [ ! -L "$parent" ] && [ ! -e "$parent" ]; then /bin/mkdir -m 755 "$parent"; fi
         """
-        let prepare = try policy.map { try stage(helper: helper, policy: $0, entry: entry) } ?? ""
+        let prepare = try policy.map { try stage(helper: helper, expectedSHA256: expectedSHA256, policy: $0, entry: entry) } ?? ""
         let publish = policy == nil ? """
         [ ! -e "$rule" ] && [ ! -e "$dir" ] || fail '无法核实撤销结果'
         /usr/bin/printf '%s\\n' \(quote(revoked))
@@ -175,7 +181,7 @@ private enum PermissionScript {
         directory /private/etc
         directory /Library
         for parent in "$rules" "$tools"; do
-            \(createParent)
+            \(prepareParent)
             directory "$parent"
         done
         /bin/mkdir "$lock" || fail '正在处理另一项权限更改，请稍后重试'
@@ -231,7 +237,7 @@ private enum PermissionScript {
         elif [ -L "$dir" ] || [ -e "$dir" ]; then
             fail '存在无法核实归属的助手目录'
         fi
-        work=$(/usr/bin/mktemp -d "$tools/.simplentfs.XXXXXX")
+        if [ -d "$tools" ]; then work=$(/usr/bin/mktemp -d "$tools/.simplentfs.XXXXXX"); fi
         \(prepare)
         if [ -f "$rule" ]; then /bin/mv "$rule" "$lock/old"; fi
         if [ -d "$dir" ]; then /bin/mv "$dir" "$work/old"; fi
@@ -239,7 +245,7 @@ private enum PermissionScript {
         """
     }
 
-    private static func stage(helper: URL, policy: MountPolicy, entry: String) throws -> String {
+    private static func stage(helper: URL, expectedSHA256: String, policy: MountPolicy, entry: String) throws -> String {
         guard policy.uid == getuid(), policy.uid != 0 else { throw PermissionConfiguration.GenerationError.unsupportedUsername }
         let descriptor = open(helper.path, O_RDONLY | O_NOFOLLOW_ANY | O_NONBLOCK)
         guard descriptor >= 0 else { throw CocoaError(.fileReadNoSuchFile) }
@@ -247,7 +253,11 @@ private enum PermissionScript {
         defer { try? source.close() }
         var info = stat()
         guard fstat(descriptor, &info) == 0, info.st_mode & S_IFMT == S_IFREG, info.st_mode & 0o111 != 0,
-              let bytes = try source.readToEnd(), !bytes.isEmpty else { throw CocoaError(.fileReadCorruptFile) }
+              info.st_size > 0, info.st_size < 16 * 1024 * 1024,
+              let bytes = try source.read(upToCount: Int(info.st_size) + 1), bytes.count == info.st_size,
+              digest(bytes) == expectedSHA256 else {
+            throw MountPoint.Invalid(message: "挂载助手与当前构建不匹配，请从可信来源重新安装完整应用。")
+        }
         let json = try JSONEncoder().encode(policy)
         return """
         digest() {
@@ -258,7 +268,7 @@ private enum PermissionScript {
             file "$1/SimpleNTFSHelper" 755
             file "$1/mounts.json" 600
             file "$2" 440
-            digest "$1/SimpleNTFSHelper" '\(digest(bytes))'
+            digest "$1/SimpleNTFSHelper" '\(expectedSHA256)'
             digest "$1/mounts.json" '\(digest(json))'
             digest "$2" '\(digest(Data(entry.utf8)))'
             /usr/sbin/visudo -cf "$2" >/dev/null

@@ -20,7 +20,6 @@ SWIFT_FILES=()
 while IFS= read -r source; do SWIFT_FILES+=("$source"); done < <(find "$SOURCES_DIR" -name '*.swift' -type f | LC_ALL=C sort)
 
 echo "🔨 开始编译..."
-swiftc -sdk "$SDK" -target arm64-apple-macos12.0 -O "${SWIFT_FILES[@]}" -o "$STAGING_DIR/SimpleNTFS"
 
 # Keep UI, editable configuration, login registration and the installer out of the privileged binary.
 swiftc -sdk "$SDK" -target arm64-apple-macos12.0 -O -whole-module-optimization \
@@ -30,6 +29,13 @@ swiftc -sdk "$SDK" -target arm64-apple-macos12.0 -O -whole-module-optimization \
     "$SOURCES_DIR/Services"/{CommandRunner,LoginMountPoint,MountPolicy,RestrictedOperation,VolumeQuery}.swift \
     -o "$STAGING_DIR/SimpleNTFSHelper"
 codesign --force --sign - --options runtime "$STAGING_DIR/SimpleNTFSHelper"
+
+# Pin the signed helper in the main executable before either file enters the app bundle.
+helper_digest="$(/usr/bin/shasum -a 256 < "$STAGING_DIR/SimpleNTFSHelper" | /usr/bin/awk '{print $1}')"
+[[ "$helper_digest" =~ ^[0-9a-f]{64}$ ]] || exit 1
+printf 'enum BundledHelper { static let sha256 = "%s" }\n' "$helper_digest" > "$STAGING_DIR/BundledHelper.swift"
+swiftc -sdk "$SDK" -target arm64-apple-macos12.0 -O "${SWIFT_FILES[@]}" \
+    "$STAGING_DIR/BundledHelper.swift" -o "$STAGING_DIR/SimpleNTFS"
 
 # Publish only after a successful compile; never clear an existing build or app directory.
 mkdir -p "$APP_BUNDLE/Contents/MacOS" "$APP_BUNDLE/Contents/Helpers"

@@ -2,6 +2,7 @@ import Foundation
 
 @main
 struct PermissionSetupTests {
+    static let expectedSHA256 = "96e4f5cdac1b7b0b66112557eca729395bcd20fac0dd2271f96e81d30e602deb"
     static let policy = MountPolicy(uid: getuid(), home: "/Users/alice", targets: ["ID": "/Users/alice/O'Brien 磁盘"])
     static let legacy = "alice ALL=(ALL) NOPASSWD: EXEC: /opt/homebrew/sbin/mount_ntfs, /sbin/mount, /usr/sbin/diskutil"
 
@@ -17,7 +18,7 @@ struct PermissionSetupTests {
         let generated = try PermissionConfiguration.generatedContent(username: "alice")
         var authorizationScript = "", install = "", revoke = ""
         let gate = DispatchSemaphore(value: 0)
-        let setup = PermissionSetup(username: "alice", helper: helper, execute: { executable, arguments, timeout in
+        let setup = PermissionSetup(helperSHA256: expectedSHA256, username: "alice", helper: helper, execute: { executable, arguments, timeout in
             precondition(executable == "/usr/bin/osascript" && arguments.count == 3 && arguments[0] == "-e")
             authorizationScript = arguments[1]
             install = arguments[2]
@@ -33,7 +34,7 @@ struct PermissionSetupTests {
         wait { result != nil }
         precondition(result == .configured && !setup.isConfiguring && setup.status == .configured)
 
-        let revoking = PermissionSetup(username: "alice", execute: { _, arguments, _ in
+        let revoking = PermissionSetup(helperSHA256: expectedSHA256, username: "alice", execute: { _, arguments, _ in
             revoke = arguments[2]
             return CommandResult(outcome: .exited(0), stdout: Data("SIMPLENTFS_REVOKED\n".utf8))
         }, readStatus: { .legacy })
@@ -54,7 +55,7 @@ struct PermissionSetupTests {
             (CommandResult(outcome: .exited(0), stdout: Data(generated.replacingOccurrences(of: "alice", with: "mallory").utf8)), "自定义")
         ]
         for (command, diagnostic) in cases {
-            let failed = PermissionSetup(username: "alice", helper: helper, execute: { _, _, _ in command }, readStatus: { .configured })
+            let failed = PermissionSetup(helperSHA256: expectedSHA256, username: "alice", helper: helper, execute: { _, _, _ in command }, readStatus: { .configured })
             failed.configure(policy: policy)
             wait { !failed.isConfiguring }
             precondition(failed.result?.success == false && failed.result!.message.contains(diagnostic),
@@ -64,12 +65,22 @@ struct PermissionSetupTests {
             }
             if diagnostic == "取消" { precondition(failed.result == .cancelled) }
         }
-        let invalid = PermissionSetup(username: "alice ALL=(ALL)", helper: helper, execute: { _, _, _ in
+        let invalid = PermissionSetup(helperSHA256: expectedSHA256, username: "alice ALL=(ALL)", helper: helper, execute: { _, _, _ in
             fatalError("不支持的用户名必须在请求授权前拒绝")
         }, readStatus: { .missing })
         invalid.configure(policy: policy)
         wait { !invalid.isConfiguring }
         guard case .failed = invalid.result else { fatalError("用户名不能被静默修改") }
+
+        let original = try Data(contentsOf: helper)
+        try Data("different executable before requesting authorization".utf8).write(to: helper)
+        let replaced = PermissionSetup(helperSHA256: expectedSHA256, username: "alice", helper: helper, execute: { _, _, _ in
+            fatalError("a replaced helper must be rejected before requesting administrator privileges")
+        }, readStatus: { .legacy })
+        replaced.configure(policy: policy)
+        wait { !replaced.isConfiguring }
+        guard case .failed = replaced.result else { fatalError("unexpected helper was accepted") }
+        try original.write(to: helper)
 
         // Compile only. Never run AppleScript or authorize a command.
         let compiled = root.appendingPathComponent("compiled.scpt")
@@ -166,6 +177,13 @@ struct PermissionSetupTests {
         precondition(beforeMigration == original, "授权期间助手或策略变化时必须保留旧规则")
         run(install)
         run(revoke)
+        let tools = dir.deletingLastPathComponent()
+        try manager.removeItem(at: tools)
+        try writeRule(legacy)
+        run(revoke)
+        precondition(!manager.fileExists(atPath: rule.path) && !manager.fileExists(atPath: tools.path),
+                     "removing an old rule must not require or create a helper parent")
+        try manager.createDirectory(at: tools, withIntermediateDirectories: false)
         try writeRule(legacy.replacingOccurrences(of: "EXEC:", with: "NOEXEC:"))
         run(revoke)
         for custom in [legacy + "\n# custom", legacy + "\0", legacy.replacingOccurrences(of: "alice", with: "bob"),
