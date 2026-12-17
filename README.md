@@ -6,7 +6,15 @@
 
 ## 安装与升级
 
-目前请从[源码构建](#构建) `umt.app`，将它放入访达的“应用程序”文件夹（`/Applications/umt.app`）。初次使用时，请先手动打开一次，核对配置和系统权限。安装位置不改变当前用户的挂载配置和授权范围。
+**如果你依赖 SimpleNTFS 挂载 NTFS 卷，升级前请先确认有其他挂载方式。** umt 不再调用第三方 NTFS 驱动。仅替换应用会保留旧版免密规则，请按下方升级步骤更新或[撤销授权](#授权与撤销)。
+
+[下载 umt 0.1.0 预览版（Apple Silicon）](https://github.com/ulleo/umt/releases/download/umt-v0.1.0/umt.zip) · [SHA-256 校验文件](https://github.com/ulleo/umt/releases/download/umt-v0.1.0/SHA256SUMS.txt) · [发行说明](https://github.com/ulleo/umt/releases/tag/umt-v0.1.0)
+
+1. 将 `umt.zip` 和 `SHA256SUMS.txt` 保存到同一目录，在该目录运行 `shasum -a 256 -c SHA256SUMS.txt`，确认输出为 `umt.zip: OK`。升级用户请先按下方步骤备份配置。
+2. 解压后将 `umt.app` 放入访达的“应用程序”文件夹（`/Applications/umt.app`）。也可以从[源码构建](#构建)。
+3. 首次使用时手动打开一次，核对配置和系统权限。
+
+预览版使用临时签名，未经 Developer ID 签名和 Apple 公证。macOS 可能阻止首次打开，更新后也可能再次询问可移除宗卷访问权限。校验值可用于确认下载内容是否一致，不能验证发布者身份。
 
 ### 从 SimpleNTFS 或使用旧标识的 umt 升级
 
@@ -25,15 +33,15 @@
 
 ### 历史版本
 
-[下载旧版 SimpleNTFS v1.3.0（Apple Silicon）](https://github.com/ulleo/umt/releases/download/v1.3.0/SimpleNTFS.zip)，解压后将 `SimpleNTFS.app` 放入“应用程序”。发布包未进行 Developer ID 签名或 Apple 公证；macOS 可能阻止首次打开。版本变化和 SHA-256 校验文件见 [发布页](https://github.com/ulleo/umt/releases/tag/v1.3.0)。
+umt 从 `umt-v0.1.0` 开始独立编号。此前的 [SimpleNTFS 1.x 版本](https://github.com/ulleo/umt/releases) 均为预发布，保留原标签和下载链接。
 
-**v1.3.0 下载包不含受限挂载助手和“登录后自动挂载”。** 下文介绍[当前源码构建](#构建)。从旧版升级后，请在[设置与权限](#配置与权限)中更新或撤销旧授权。仅替换应用会保留原有免密规则。
+[SimpleNTFS v1.3.0](https://github.com/ulleo/umt/releases/tag/v1.3.0) 的[旧版安装包](https://github.com/ulleo/umt/releases/download/v1.3.0/SimpleNTFS.zip) 不含受限挂载助手和“登录后自动挂载”。
 
 ## 支持范围
 
 构建目标为 **macOS 12.0+、Apple Silicon（arm64）**。手动、批量和登录任务共用受限挂载助手。助手只操作经管理员批准、能确认唯一身份和外置来源的卷。
 
-| 文件系统 | 当前源码的挂载支持 |
+| 文件系统 | umt 的挂载支持 |
 | --- | --- |
 | NTFS | 可查询和普通卸载，无法挂载或重新挂载 |
 | exFAT | 系统 `/sbin/mount_exfat` |
