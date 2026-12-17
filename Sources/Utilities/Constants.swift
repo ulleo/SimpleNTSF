@@ -4,7 +4,7 @@ import Foundation
 
 enum Constants {
     static let bundleIdentifier = "com.ulleo.umt"
-    static let appVersion = "0.1.0"
+    static let appVersion = "0.2.0"
     static let configDirName = ".umt"
     static let configFileName = "volumes.conf"
     static let diskUtilPath = "/usr/sbin/diskutil"
