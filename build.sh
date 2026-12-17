@@ -41,7 +41,8 @@ swiftc -sdk "$SDK" -target arm64-apple-macos12.0 -O "${SWIFT_FILES[@]}" \
     "$STAGING_DIR/BundledHelper.swift" -o "$STAGING_DIR/umt"
 
 # Publish only after a successful compile; never clear an existing build or app directory.
-mkdir -p "$APP_BUNDLE/Contents/MacOS" "$APP_BUNDLE/Contents/Helpers"
+mkdir -p "$APP_BUNDLE/Contents/MacOS" "$APP_BUNDLE/Contents/Helpers" "$APP_BUNDLE/Contents/Resources"
+cp "$SCRIPT_DIR/Resources/AppIcon.icns" "$APP_BUNDLE/Contents/Resources/AppIcon.icns"
 cp "$STAGING_DIR/umtHelper" "$APP_BUNDLE/Contents/Helpers/umtHelper"
 cp "$STAGING_DIR/umt" "$BUILD_DIR/umt"
 cp "$STAGING_DIR/umt" "$APP_BUNDLE/Contents/MacOS/umt"
@@ -52,6 +53,7 @@ cat > "$APP_BUNDLE/Contents/Info.plist" << PLIST
 <plist version="1.0">
 <dict>
     <key>CFBundleExecutable</key><string>umt</string>
+    <key>CFBundleIconFile</key><string>AppIcon.icns</string>
     <key>CFBundleIdentifier</key><string>$BUNDLE_ID</string>
     <key>CFBundleName</key><string>umt</string>
     <key>CFBundleShortVersionString</key><string>$APP_VERSION</string>
