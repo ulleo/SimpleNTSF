@@ -43,6 +43,7 @@ swiftc -sdk "$SDK" -target arm64-apple-macos12.0 -O "${SWIFT_FILES[@]}" \
 # Publish only after a successful compile; never clear an existing build or app directory.
 mkdir -p "$APP_BUNDLE/Contents/MacOS" "$APP_BUNDLE/Contents/Helpers" "$APP_BUNDLE/Contents/Resources"
 cp "$SCRIPT_DIR/Resources/AppIcon.icns" "$APP_BUNDLE/Contents/Resources/AppIcon.icns"
+cp "$SCRIPT_DIR/LICENSE" "$APP_BUNDLE/Contents/Resources/LICENSE"
 cp "$STAGING_DIR/umtHelper" "$APP_BUNDLE/Contents/Helpers/umtHelper"
 cp "$STAGING_DIR/umt" "$BUILD_DIR/umt"
 cp "$STAGING_DIR/umt" "$APP_BUNDLE/Contents/MacOS/umt"
@@ -58,6 +59,7 @@ cat > "$APP_BUNDLE/Contents/Info.plist" << PLIST
     <key>CFBundleName</key><string>umt</string>
     <key>CFBundleShortVersionString</key><string>$APP_VERSION</string>
     <key>CFBundleVersion</key><string>$APP_VERSION</string>
+    <key>NSHumanReadableCopyright</key><string>Copyright © 2026 ulleo · GPL-3.0-only</string>
     <key>CFBundlePackageType</key><string>APPL</string>
     <key>LSMinimumSystemVersion</key><string>12.0</string>
     <key>NSRemovableVolumesUsageDescription</key><string>umt 需要访问可移除宗卷，以核对挂载位置并显示存储空间用量。</string>

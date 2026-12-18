@@ -191,3 +191,13 @@ UMT_TEST_LOCAL_DRIVER=1 ./test.sh NTFSInstallationTests PermissionSetupTests
 - macOS 12 上运行及真实 diskutil plist 捕获，以及其他文件系统真实介质验证；合成样例不代表真实字段结构已验证。
 
 自动化测试通过和最低部署目标编译成功，均不替代上述实机验收。
+
+## 开源许可
+
+Copyright © 2026 ulleo
+
+umt 采用 [GNU 通用公共许可证第 3 版](LICENSE)（`GPL-3.0-only`）。你可以使用、修改、分发或出售 umt。仅供自己使用的修改无需公开。向他人分发修改版时，须按 GPLv3 授权，注明修改及日期。分发应用程序时，还须按许可证要求向接收者提供对应的完整源码。
+
+在 GitHub Releases 的同一发布页，可通过 **Source code** 下载对应版本的源码。`./build.sh` 会将许可证全文复制到 `umt.app/Contents/Resources/LICENSE`。
+
+macFUSE、ntfs-3g-mac 和 gettext 等第三方组件适用各自的许可证。
