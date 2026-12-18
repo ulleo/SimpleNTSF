@@ -37,6 +37,7 @@ jobs:
           version="$(awk -F '"' '/static let appVersion =/ { print $2 }' Sources/Utilities/Constants.swift)"
           test "$(plutil -extract CFBundleShortVersionString raw -o - "$plist")" = "$version"
           test "$(plutil -extract CFBundleVersion raw -o - "$plist")" = "$version"
+          cmp LICENSE "$app/Contents/Resources/LICENSE"
           codesign --verify --deep --strict "$app"
           codesign --verify --strict "$app/Contents/Helpers/umtHelper"
           echo "UMT_VERSION=$version" >> "$GITHUB_ENV"
